@@ -443,6 +443,7 @@ pathlib.Path(sys.argv[2]).write_bytes(raw)
 pathlib.Path(sys.argv[3]).write_bytes(der)
 pathlib.Path(sys.argv[4]).write_text(hashlib.sha256(raw).hexdigest(), encoding="ascii")
 PY
+public_fingerprint=$(<"$tmp_dir/public-fingerprint")
 [[ "$public_fingerprint" == "$TRUSTED_UPDATE_KEY_SHA256" ]] ||
     fail "The configured Ed25519 public key fingerprint has changed."
 printf 'Trusted Ed25519 public-key SHA-256 fingerprint: %s\n' \
