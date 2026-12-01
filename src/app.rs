@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::{
     components,
-    documents::{self, DocumentMetadata, ImportOutcome, SearchResult},
+    documents::{self, DocumentMetadata, ImportOutcome, KnowledgeBase, SearchResult},
     history::{self, Conversation, ConversationSearchResult, MessageAttachment, MessageSource},
     media::{BackendStatus, MediaImage},
     media_process::MediaProcessManager,
@@ -211,6 +211,35 @@ pub(super) enum Message {
         event: ChatEvent,
     },
     HistoryLoaded(Result<Vec<Conversation>, String>),
+    KnowledgeBasesLoaded {
+        request_id: u64,
+        result: Result<Vec<KnowledgeBase>, String>,
+    },
+    RefreshKnowledgeBases,
+    SelectKnowledgeBase(String),
+    KnowledgeBaseNameEdited(String),
+    CreateKnowledgeBase,
+    KnowledgeBaseCreated {
+        request_id: u64,
+        result: Result<KnowledgeBase, String>,
+    },
+    BeginRenameKnowledgeBase,
+    CancelKnowledgeBaseRename,
+    SaveKnowledgeBaseRename,
+    KnowledgeBaseRenamed {
+        request_id: u64,
+        id: String,
+        name: String,
+        result: Result<(), String>,
+    },
+    RequestDeleteKnowledgeBase,
+    CancelDeleteKnowledgeBase,
+    ConfirmDeleteKnowledgeBase,
+    KnowledgeBaseDeleted {
+        request_id: u64,
+        id: String,
+        result: Result<(), String>,
+    },
     ImportDocuments,
     DocumentFilesChosen {
         request_id: u64,
@@ -235,6 +264,12 @@ pub(super) enum Message {
         request_id: u64,
         query: String,
         result: Result<Vec<SearchResult>, String>,
+    },
+    ReindexDocument(String),
+    DocumentReindexed {
+        request_id: u64,
+        id: String,
+        result: Result<DocumentMetadata, String>,
     },
     SelectDocumentContextMode(DocumentContextMode),
     ToggleDocumentChatContext(String),
@@ -440,6 +475,15 @@ pub(super) struct App {
     pub(super) conversation_search_loading: bool,
     pub(super) pinning_conversation_id: Option<String>,
     pub(super) thinking_frame: u8,
+    pub(super) knowledge_bases: Vec<KnowledgeBase>,
+    pub(super) selected_knowledge_base_id: Option<String>,
+    pub(super) knowledge_base_load_request_id: u64,
+    pub(super) knowledge_base_request_id: u64,
+    pub(super) knowledge_bases_loading: bool,
+    pub(super) knowledge_base_name_draft: String,
+    pub(super) editing_knowledge_base_id: Option<String>,
+    pub(super) pending_knowledge_base_deletion: Option<String>,
+    pub(super) deleting_knowledge_base_id: Option<String>,
     pub(super) documents: Vec<DocumentMetadata>,
     pub(super) selected_document_id: Option<String>,
     pub(super) selected_document_text: Option<String>,
@@ -449,6 +493,9 @@ pub(super) struct App {
     pub(super) document_detail_request_id: u64,
     pub(super) document_search_request_id: u64,
     pub(super) document_import_request_id: u64,
+    pub(super) document_import_knowledge_base_id: Option<String>,
+    pub(super) document_reindex_request_id: u64,
+    pub(super) reindexing_document_id: Option<String>,
     pub(super) documents_loading: bool,
     pub(super) document_detail_loading: bool,
     pub(super) document_search_loading: bool,
@@ -575,6 +622,15 @@ impl Default for App {
             conversation_search_loading: false,
             pinning_conversation_id: None,
             thinking_frame: 0,
+            knowledge_bases: Vec::new(),
+            selected_knowledge_base_id: None,
+            knowledge_base_load_request_id: 0,
+            knowledge_base_request_id: 0,
+            knowledge_bases_loading: true,
+            knowledge_base_name_draft: String::new(),
+            editing_knowledge_base_id: None,
+            pending_knowledge_base_deletion: None,
+            deleting_knowledge_base_id: None,
             documents: Vec::new(),
             selected_document_id: None,
             selected_document_text: None,
@@ -584,6 +640,9 @@ impl Default for App {
             document_detail_request_id: 0,
             document_search_request_id: 0,
             document_import_request_id: 0,
+            document_import_knowledge_base_id: None,
+            document_reindex_request_id: 0,
+            reindexing_document_id: None,
             documents_loading: true,
             document_detail_loading: false,
             document_search_loading: false,
@@ -648,19 +707,15 @@ impl App {
         let history_task = Task::perform(history::load_all_async(), |result| {
             Message::HistoryLoaded(result.map_err(|error| error.to_string()))
         });
-        let documents_task = Task::perform(documents::load_documents_async(), |result| {
-            Message::DocumentsLoaded {
-                request_id: 1,
-                result,
-            }
-        });
+        app.knowledge_base_load_request_id = 1;
+        let knowledge_bases_task = update::load_knowledge_bases_task(1);
         let media_task = update::media_probe_task(
             app.media_backend_request_id,
             app.media_process_manager.clone(),
         );
         (
             app,
-            Task::batch([model_task, history_task, documents_task, media_task]),
+            Task::batch([model_task, history_task, knowledge_bases_task, media_task]),
         )
     }
 
@@ -756,6 +811,13 @@ impl App {
             self.history_loaded,
             self.document_context_mode,
             &self.selected_document_context_ids,
+            &self.knowledge_bases,
+            self.selected_knowledge_base_id.as_deref(),
+            self.knowledge_bases_loading,
+            &self.knowledge_base_name_draft,
+            self.editing_knowledge_base_id.as_deref(),
+            self.pending_knowledge_base_deletion.as_deref(),
+            self.deleting_knowledge_base_id.as_deref(),
             &self.documents,
             self.selected_document_id.as_deref(),
             self.selected_document_text.as_deref(),
@@ -767,6 +829,7 @@ impl App {
             self.document_importing,
             self.pending_document_removal.as_deref(),
             self.removing_document_id.as_deref(),
+            self.reindexing_document_id.as_deref(),
             self.document_error.as_deref(),
             self.document_notice.as_deref(),
             &self.media_backend_status,

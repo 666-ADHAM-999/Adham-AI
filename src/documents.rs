@@ -13,6 +13,21 @@ const HIGHLIGHT_START: &str = "\u{e000}";
 const HIGHLIGHT_END: &str = "\u{e001}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct KnowledgeBase {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) created_at: u64,
+    pub(super) updated_at: u64,
+    pub(super) document_count: usize,
+}
+
+impl std::fmt::Display for KnowledgeBase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} ({})", self.name, self.document_count)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DocumentMetadata {
     pub(super) id: String,
     pub(super) original_filename: String,
@@ -64,10 +79,48 @@ struct ExtractedDocument {
     content: String,
 }
 
-pub(super) async fn load_documents_async() -> Result<Vec<DocumentMetadata>, String> {
+pub(super) async fn load_knowledge_bases_async() -> Result<Vec<KnowledgeBase>, String> {
     tokio::task::spawn_blocking(|| {
         let store = HistoryStore::open(&history::storage_path()?)?;
-        list_documents(&store)
+        list_knowledge_bases(&store)
+    })
+    .await
+    .map_err(|error| format!("Knowledge base storage worker failed: {error}"))?
+}
+
+pub(super) async fn create_knowledge_base_async(name: String) -> Result<KnowledgeBase, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = HistoryStore::open(&history::storage_path()?)?;
+        create_knowledge_base(&mut store, &name)
+    })
+    .await
+    .map_err(|error| format!("Knowledge base storage worker failed: {error}"))?
+}
+
+pub(super) async fn rename_knowledge_base_async(id: String, name: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = HistoryStore::open(&history::storage_path()?)?;
+        rename_knowledge_base(&mut store, &id, &name)
+    })
+    .await
+    .map_err(|error| format!("Knowledge base storage worker failed: {error}"))?
+}
+
+pub(super) async fn delete_knowledge_base_async(id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = HistoryStore::open(&history::storage_path()?)?;
+        delete_knowledge_base(&mut store, &id)
+    })
+    .await
+    .map_err(|error| format!("Knowledge base storage worker failed: {error}"))?
+}
+
+pub(super) async fn load_documents_async(
+    knowledge_base_id: Option<String>,
+) -> Result<Vec<DocumentMetadata>, String> {
+    tokio::task::spawn_blocking(move || {
+        let store = HistoryStore::open(&history::storage_path()?)?;
+        list_documents(&store, knowledge_base_id.as_deref())
     })
     .await
     .map_err(|error| format!("Document storage worker failed: {error}"))?
@@ -82,31 +135,37 @@ pub(super) async fn load_document_async(id: String) -> Result<Option<StoredDocum
     .map_err(|error| format!("Document storage worker failed: {error}"))?
 }
 
-pub(super) async fn import_paths_async(paths: Vec<PathBuf>) -> Result<ImportOutcome, String> {
+pub(super) async fn import_paths_async(
+    paths: Vec<PathBuf>,
+    knowledge_base_id: String,
+) -> Result<ImportOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let mut store = HistoryStore::open(&history::storage_path()?)?;
         let mut outcome = ImportOutcome::default();
         for path in paths {
             match extract_document(&path) {
-                Ok(document) => match save_document(&mut store, document) {
-                    Ok((metadata, imported, removed_id)) => {
-                        outcome.documents.push(metadata);
-                        if let Some(id) = removed_id {
-                            outcome.removed_ids.push(id);
+                Ok(document) => {
+                    match save_document_to_knowledge_base(&mut store, document, &knowledge_base_id)
+                    {
+                        Ok((metadata, imported, removed_id)) => {
+                            outcome.documents.push(metadata);
+                            if let Some(id) = removed_id {
+                                outcome.removed_ids.push(id);
+                            }
+                            if imported {
+                                outcome.imported += 1;
+                            } else {
+                                outcome.duplicates += 1;
+                            }
                         }
-                        if imported {
-                            outcome.imported += 1;
-                        } else {
-                            outcome.duplicates += 1;
-                        }
+                        Err(error) => outcome.errors.push(format!(
+                            "{}: {error}",
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("Document")
+                        )),
                     }
-                    Err(error) => outcome.errors.push(format!(
-                        "{}: {error}",
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("Document")
-                    )),
-                },
+                }
                 Err(error) => outcome.errors.push(format!(
                     "{}: {error}",
                     path.file_name()
@@ -245,10 +304,13 @@ fn extract_chat_attachment(path: &Path) -> Result<history::MessageAttachment, St
     })
 }
 
-pub(super) async fn search_async(query: String) -> Result<Vec<SearchResult>, String> {
+pub(super) async fn search_async(
+    query: String,
+    knowledge_base_id: String,
+) -> Result<Vec<SearchResult>, String> {
     tokio::task::spawn_blocking(move || {
         let store = HistoryStore::open(&history::storage_path()?)?;
-        search_documents(&store, &query)
+        search_documents_in_knowledge_base(&store, &query, &knowledge_base_id)
     })
     .await
     .map_err(|error| format!("Document search worker failed: {error}"))?
@@ -257,6 +319,7 @@ pub(super) async fn search_async(query: String) -> Result<Vec<SearchResult>, Str
 pub(super) async fn retrieve_async(
     query: String,
     document_ids: Option<Vec<String>>,
+    knowledge_base_id: Option<String>,
     limit: usize,
 ) -> Result<Vec<MessageSource>, String> {
     tokio::task::spawn_blocking(move || {
@@ -265,8 +328,14 @@ pub(super) async fn retrieve_async(
             return Ok(Vec::new());
         }
         ensure_documents_have_text(&store, document_ids.as_deref())?;
-        let results =
-            search_documents_filtered(&store, &query, document_ids.as_deref(), limit, true)?;
+        let results = search_documents_filtered_in_knowledge_base(
+            &store,
+            &query,
+            knowledge_base_id.as_deref(),
+            document_ids.as_deref(),
+            limit,
+            true,
+        )?;
         Ok(results
             .into_iter()
             .map(|result| MessageSource {
@@ -280,13 +349,177 @@ pub(super) async fn retrieve_async(
     .map_err(|error| format!("Document retrieval worker failed: {error}"))?
 }
 
-pub(super) async fn delete_async(id: String) -> Result<(), String> {
+pub(super) async fn delete_async(id: String, knowledge_base_id: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let mut store = HistoryStore::open(&history::storage_path()?)?;
-        delete_document(&mut store, &id).map(|_| ())
+        remove_document_from_knowledge_base(&mut store, &id, &knowledge_base_id).map(|_| ())
     })
     .await
     .map_err(|error| format!("Document deletion worker failed: {error}"))?
+}
+
+pub(super) async fn reindex_async(
+    id: String,
+    knowledge_base_id: String,
+) -> Result<DocumentMetadata, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut store = HistoryStore::open(&history::storage_path()?)?;
+        reindex_document(&mut store, &id, &knowledge_base_id)
+    })
+    .await
+    .map_err(|error| format!("Document indexing worker failed: {error}"))?
+}
+
+fn reindex_document(
+    store: &mut HistoryStore,
+    id: &str,
+    knowledge_base_id: &str,
+) -> Result<DocumentMetadata, String> {
+    let source_path = store
+        .connection
+        .query_row(
+            "SELECT source_path FROM documents WHERE id = ?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("Could not find document source for re-indexing: {error}"))?
+        .ok_or_else(|| "This document no longer exists.".to_owned())?;
+    let document = extract_document(Path::new(&source_path))
+        .map_err(|error| format!("Could not re-index the document: {error}"))?;
+    let (metadata, _, _) = save_document_to_knowledge_base(store, document, knowledge_base_id)?;
+    Ok(metadata)
+}
+
+fn list_knowledge_bases(store: &HistoryStore) -> Result<Vec<KnowledgeBase>, String> {
+    let mut statement = store
+        .connection
+        .prepare(
+            "SELECT k.id, k.name, k.created_at, k.updated_at,
+                    COUNT(kbd.document_id)
+             FROM knowledge_bases k
+             LEFT JOIN knowledge_base_documents kbd ON kbd.knowledge_base_id = k.id
+             GROUP BY k.id
+             ORDER BY k.created_at ASC, k.id ASC",
+        )
+        .map_err(|error| format!("Could not prepare knowledge base list: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(KnowledgeBase {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: to_u64(row.get(2)?)?,
+                updated_at: to_u64(row.get(3)?)?,
+                document_count: usize::try_from(row.get::<_, i64>(4)?).unwrap_or(usize::MAX),
+            })
+        })
+        .map_err(|error| format!("Could not load knowledge bases: {error}"))?;
+    rows.map(|row| row.map_err(|error| format!("Could not read knowledge base: {error}")))
+        .collect()
+}
+
+fn create_knowledge_base(store: &mut HistoryStore, name: &str) -> Result<KnowledgeBase, String> {
+    let name = validate_knowledge_base_name(name)?;
+    let now = history::now_millis();
+    let id = format!("kb-{}", new_document_id());
+    store
+        .connection
+        .execute(
+            "INSERT INTO knowledge_bases (id, name, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?3)",
+            rusqlite::params![id, name, to_i64(now)],
+        )
+        .map_err(|error| format!("Could not create knowledge base: {error}"))?;
+    Ok(KnowledgeBase {
+        id,
+        name: name.to_owned(),
+        created_at: now,
+        updated_at: now,
+        document_count: 0,
+    })
+}
+
+fn rename_knowledge_base(store: &mut HistoryStore, id: &str, name: &str) -> Result<(), String> {
+    let name = validate_knowledge_base_name(name)?;
+    let changed = store
+        .connection
+        .execute(
+            "UPDATE knowledge_bases SET name = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, name, to_i64(history::now_millis())],
+        )
+        .map_err(|error| format!("Could not rename knowledge base: {error}"))?;
+    if changed == 0 {
+        return Err("This knowledge base no longer exists.".into());
+    }
+    Ok(())
+}
+
+fn delete_knowledge_base(store: &mut HistoryStore, id: &str) -> Result<(), String> {
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("Could not begin knowledge base deletion: {error}"))?;
+    let count: i64 = transaction
+        .query_row("SELECT COUNT(*) FROM knowledge_bases", [], |row| row.get(0))
+        .map_err(|error| format!("Could not count knowledge bases: {error}"))?;
+    if count <= 1 {
+        return Err("At least one knowledge base must remain.".into());
+    }
+
+    let document_ids = {
+        let mut statement = transaction
+            .prepare(
+                "SELECT document_id FROM knowledge_base_documents
+                 WHERE knowledge_base_id = ?1",
+            )
+            .map_err(|error| format!("Could not prepare knowledge base documents: {error}"))?;
+        let rows = statement
+            .query_map([id], |row| row.get::<_, String>(0))
+            .map_err(|error| format!("Could not list knowledge base documents: {error}"))?;
+        rows.map(|row| row.map_err(|error| format!("Could not read document reference: {error}")))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let deleted = transaction
+        .execute("DELETE FROM knowledge_bases WHERE id = ?1", [id])
+        .map_err(|error| format!("Could not delete knowledge base: {error}"))?;
+    if deleted == 0 {
+        return Err("This knowledge base no longer exists.".into());
+    }
+    for document_id in document_ids {
+        let still_linked: bool = transaction
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM knowledge_base_documents WHERE document_id = ?1
+                )",
+                [&document_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Could not check shared document references: {error}"))?;
+        if !still_linked {
+            transaction
+                .execute(
+                    "DELETE FROM document_search WHERE document_id = ?1",
+                    [&document_id],
+                )
+                .map_err(|error| {
+                    format!("Could not remove deleted document from search: {error}")
+                })?;
+            transaction
+                .execute("DELETE FROM documents WHERE id = ?1", [&document_id])
+                .map_err(|error| format!("Could not remove unreferenced document: {error}"))?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("Could not finish knowledge base deletion: {error}"))
+}
+
+fn validate_knowledge_base_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err("Knowledge base names must contain 1 to 80 characters.".into());
+    }
+    Ok(name)
 }
 
 fn extract_document(path: &Path) -> Result<ExtractedDocument, String> {
@@ -363,14 +596,33 @@ fn extract_document(path: &Path) -> Result<ExtractedDocument, String> {
 
 use std::io::Read;
 
+#[cfg(test)]
 fn save_document(
     store: &mut HistoryStore,
     document: ExtractedDocument,
+) -> Result<(DocumentMetadata, bool, Option<String>), String> {
+    save_document_to_knowledge_base(store, document, "default")
+}
+
+fn save_document_to_knowledge_base(
+    store: &mut HistoryStore,
+    document: ExtractedDocument,
+    knowledge_base_id: &str,
 ) -> Result<(DocumentMetadata, bool, Option<String>), String> {
     let transaction = store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| format!("Could not begin document import: {error}"))?;
+    let knowledge_base_exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_bases WHERE id = ?1)",
+            [knowledge_base_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not validate knowledge base: {error}"))?;
+    if !knowledge_base_exists {
+        return Err("The selected knowledge base no longer exists.".into());
+    }
 
     let by_fingerprint = transaction
         .query_row(
@@ -398,15 +650,43 @@ fn save_document(
         if let Some(previous_id) = by_path {
             transaction
                 .execute(
-                    "DELETE FROM document_search WHERE document_id = ?1",
-                    [&previous_id],
+                    "DELETE FROM knowledge_base_documents
+                     WHERE knowledge_base_id = ?1 AND document_id = ?2",
+                    rusqlite::params![knowledge_base_id, previous_id],
                 )
-                .map_err(|error| format!("Could not update duplicate document index: {error}"))?;
-            transaction
-                .execute("DELETE FROM documents WHERE id = ?1", [&previous_id])
-                .map_err(|error| format!("Could not replace changed document: {error}"))?;
-            removed_id = Some(previous_id);
+                .map_err(|error| format!("Could not update document collection: {error}"))?;
+            let still_linked: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM knowledge_base_documents WHERE document_id = ?1
+                    )",
+                    [&previous_id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("Could not check shared document references: {error}"))?;
+            if !still_linked {
+                transaction
+                    .execute(
+                        "DELETE FROM document_search WHERE document_id = ?1",
+                        [&previous_id],
+                    )
+                    .map_err(|error| {
+                        format!("Could not update duplicate document index: {error}")
+                    })?;
+                transaction
+                    .execute("DELETE FROM documents WHERE id = ?1", [&previous_id])
+                    .map_err(|error| format!("Could not replace changed document: {error}"))?;
+                removed_id = Some(previous_id);
+            }
         }
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO knowledge_base_documents
+                    (knowledge_base_id, document_id, linked_at)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![knowledge_base_id, id, to_i64(history::now_millis())],
+            )
+            .map_err(|error| format!("Could not add document to knowledge base: {error}"))?;
         transaction
             .commit()
             .map_err(|error| format!("Could not finish duplicate check: {error}"))?;
@@ -469,23 +749,52 @@ fn save_document(
         )
         .map_err(|error| format!("Could not index local document text: {error}"))?;
     transaction
+        .execute(
+            "INSERT OR IGNORE INTO knowledge_base_documents
+                (knowledge_base_id, document_id, linked_at)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                knowledge_base_id,
+                metadata.id,
+                to_i64(history::now_millis())
+            ],
+        )
+        .map_err(|error| format!("Could not add document to knowledge base: {error}"))?;
+    transaction
         .commit()
         .map_err(|error| format!("Could not finish document import: {error}"))?;
     Ok((metadata, true, None))
 }
 
-fn list_documents(store: &HistoryStore) -> Result<Vec<DocumentMetadata>, String> {
+fn list_documents(
+    store: &HistoryStore,
+    knowledge_base_id: Option<&str>,
+) -> Result<Vec<DocumentMetadata>, String> {
+    let mut sql = String::from(
+        "SELECT d.id, d.original_filename, d.source_path, d.file_type, d.file_size,
+                d.imported_at, d.fingerprint, d.indexing_status
+         FROM documents d",
+    );
+    if knowledge_base_id.is_some() {
+        sql.push_str(
+            " JOIN knowledge_base_documents kbd ON kbd.document_id = d.id
+              WHERE kbd.knowledge_base_id = ?1",
+        );
+    }
+    sql.push_str(" ORDER BY d.imported_at DESC, d.id ASC");
     let mut statement = store
         .connection
-        .prepare(
-            "SELECT id, original_filename, source_path, file_type, file_size,
-                    imported_at, fingerprint, indexing_status
-             FROM documents ORDER BY imported_at DESC, id ASC",
-        )
+        .prepare(&sql)
         .map_err(|error| format!("Could not prepare document list: {error}"))?;
-    let rows = statement
-        .query_map([], read_metadata)
-        .map_err(|error| format!("Could not load documents: {error}"))?;
+    let rows = if let Some(id) = knowledge_base_id {
+        statement
+            .query_map([id], read_metadata)
+            .map_err(|error| format!("Could not load documents: {error}"))?
+    } else {
+        statement
+            .query_map([], read_metadata)
+            .map_err(|error| format!("Could not load documents: {error}"))?
+    };
     rows.map(|row| row.map_err(|error| format!("Could not read document information: {error}")))
         .collect()
 }
@@ -516,13 +825,48 @@ fn load_document(store: &HistoryStore, id: &str) -> Result<Option<StoredDocument
     Ok(Some(StoredDocument { metadata, content }))
 }
 
+#[cfg(test)]
 fn search_documents(store: &HistoryStore, query: &str) -> Result<Vec<SearchResult>, String> {
-    search_documents_filtered(store, query, None, 50, false)
+    search_documents_filtered_in_knowledge_base(store, query, None, None, 50, false)
 }
 
+fn search_documents_in_knowledge_base(
+    store: &HistoryStore,
+    query: &str,
+    knowledge_base_id: &str,
+) -> Result<Vec<SearchResult>, String> {
+    search_documents_filtered_in_knowledge_base(
+        store,
+        query,
+        Some(knowledge_base_id),
+        None,
+        50,
+        false,
+    )
+}
+
+#[cfg(test)]
 fn search_documents_filtered(
     store: &HistoryStore,
     query: &str,
+    document_ids: Option<&[String]>,
+    limit: usize,
+    content_only: bool,
+) -> Result<Vec<SearchResult>, String> {
+    search_documents_filtered_in_knowledge_base(
+        store,
+        query,
+        None,
+        document_ids,
+        limit,
+        content_only,
+    )
+}
+
+fn search_documents_filtered_in_knowledge_base(
+    store: &HistoryStore,
+    query: &str,
+    knowledge_base_id: Option<&str>,
     document_ids: Option<&[String]>,
     limit: usize,
     content_only: bool,
@@ -560,16 +904,26 @@ fn search_documents_filtered(
          WHERE document_search MATCH ?1",
     );
     if let Some(ids) = document_ids {
+        let first_document_parameter = 4 + usize::from(knowledge_base_id.is_some());
         sql.push_str(" AND document_search.document_id IN (");
         sql.push_str(
             &(0..ids.len())
-                .map(|index| format!("?{}", index + 4))
+                .map(|index| format!("?{}", index + first_document_parameter))
                 .collect::<Vec<_>>()
                 .join(", "),
         );
         sql.push(')');
     }
-    let limit_parameter = 4 + document_ids.map_or(0, <[String]>::len);
+    if knowledge_base_id.is_some() {
+        sql.push_str(
+            " AND EXISTS (
+                SELECT 1 FROM knowledge_base_documents kbd
+                WHERE kbd.document_id = d.id AND kbd.knowledge_base_id = ?4
+            )",
+        );
+    }
+    let limit_parameter =
+        4 + usize::from(knowledge_base_id.is_some()) + document_ids.map_or(0, <[String]>::len);
     sql.push_str(&format!(
         " ORDER BY rank, d.original_filename COLLATE NOCASE, d.id LIMIT ?{limit_parameter}"
     ));
@@ -582,6 +936,9 @@ fn search_documents_filtered(
         rusqlite::types::Value::Text(HIGHLIGHT_START.into()),
         rusqlite::types::Value::Text(HIGHLIGHT_END.into()),
     ];
+    if let Some(knowledge_base_id) = knowledge_base_id {
+        parameters.push(rusqlite::types::Value::Text(knowledge_base_id.into()));
+    }
     if let Some(ids) = document_ids {
         parameters.extend(ids.iter().cloned().map(rusqlite::types::Value::Text));
     }
@@ -676,6 +1033,7 @@ fn split_highlighted_excerpt(snippet: &str) -> (String, Vec<String>) {
     (excerpt, matched_fragments)
 }
 
+#[cfg(test)]
 fn delete_document(store: &mut HistoryStore, id: &str) -> Result<bool, String> {
     let transaction = store
         .connection
@@ -691,6 +1049,51 @@ fn delete_document(store: &mut HistoryStore, id: &str) -> Result<bool, String> {
         .commit()
         .map_err(|error| format!("Could not finish document removal: {error}"))?;
     Ok(deleted == 1)
+}
+
+fn remove_document_from_knowledge_base(
+    store: &mut HistoryStore,
+    document_id: &str,
+    knowledge_base_id: &str,
+) -> Result<bool, String> {
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("Could not begin document removal: {error}"))?;
+    let removed = transaction
+        .execute(
+            "DELETE FROM knowledge_base_documents
+             WHERE knowledge_base_id = ?1 AND document_id = ?2",
+            rusqlite::params![knowledge_base_id, document_id],
+        )
+        .map_err(|error| format!("Could not remove document from knowledge base: {error}"))?;
+    if removed == 0 {
+        return Ok(false);
+    }
+    let still_linked: bool = transaction
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM knowledge_base_documents WHERE document_id = ?1
+            )",
+            [document_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not check shared document references: {error}"))?;
+    if !still_linked {
+        transaction
+            .execute(
+                "DELETE FROM document_search WHERE document_id = ?1",
+                [document_id],
+            )
+            .map_err(|error| format!("Could not remove document from local search: {error}"))?;
+        transaction
+            .execute("DELETE FROM documents WHERE id = ?1", [document_id])
+            .map_err(|error| format!("Could not remove document: {error}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("Could not finish document removal: {error}"))?;
+    Ok(true)
 }
 
 fn query_metadata(
@@ -869,7 +1272,7 @@ mod tests {
         assert!(!inserted);
         assert!(removed_id.is_none());
         assert_eq!(duplicate.id, created.id);
-        assert_eq!(list_documents(&store).unwrap().len(), 1);
+        assert_eq!(list_documents(&store, None).unwrap().len(), 1);
 
         std::fs::write(&first, "# Updated\nمرحبا").unwrap();
         let (updated, inserted, _) =
@@ -882,6 +1285,79 @@ mod tests {
         );
         assert!(search_documents(&store, "Shared").unwrap().is_empty());
         assert_eq!(search_documents(&store, "مرحبا").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn knowledge_bases_support_crud_and_preserve_shared_documents() {
+        let temp = TempStore::new();
+        let first = temp.root.join("first.md");
+        let copy = temp.root.join("copy.md");
+        let exclusive = temp.root.join("exclusive.md");
+        std::fs::write(&first, "Shared content across collections.").unwrap();
+        std::fs::write(&copy, "Shared content across collections.").unwrap();
+        std::fs::write(&exclusive, "Collection-only private phrase.").unwrap();
+
+        let mut store = temp.open();
+        assert!(delete_knowledge_base(&mut store, "default").is_err());
+        let created = create_knowledge_base(&mut store, "  Research Notes  ").unwrap();
+        assert_eq!(created.name, "Research Notes");
+        assert!(create_knowledge_base(&mut store, "  ").is_err());
+        rename_knowledge_base(&mut store, &created.id, "Project Archive").unwrap();
+        assert_eq!(
+            list_knowledge_bases(&store)
+                .unwrap()
+                .iter()
+                .find(|base| base.id == created.id)
+                .unwrap()
+                .name,
+            "Project Archive"
+        );
+
+        let (original, _, _) = save_document_to_knowledge_base(
+            &mut store,
+            extract_document(&first).unwrap(),
+            "default",
+        )
+        .unwrap();
+        let (shared, inserted, _) = save_document_to_knowledge_base(
+            &mut store,
+            extract_document(&copy).unwrap(),
+            &created.id,
+        )
+        .unwrap();
+        assert!(!inserted);
+        assert_eq!(shared.id, original.id);
+        assert_eq!(list_documents(&store, Some("default")).unwrap().len(), 1);
+        assert_eq!(list_documents(&store, Some(&created.id)).unwrap().len(), 1);
+        save_document_to_knowledge_base(
+            &mut store,
+            extract_document(&exclusive).unwrap(),
+            &created.id,
+        )
+        .unwrap();
+        assert!(
+            search_documents_in_knowledge_base(&store, "Shared", "default")
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(
+            search_documents_in_knowledge_base(&store, "private", "default")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            search_documents_in_knowledge_base(&store, "private", &created.id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(remove_document_from_knowledge_base(&mut store, &original.id, "default").unwrap());
+        assert!(load_document(&store, &original.id).unwrap().is_some());
+        delete_knowledge_base(&mut store, &created.id).unwrap();
+        assert!(load_document(&store, &original.id).unwrap().is_none());
+        assert_eq!(list_knowledge_bases(&store).unwrap().len(), 1);
     }
 
     #[test]
@@ -1067,6 +1543,30 @@ mod tests {
     }
 
     #[test]
+    fn reindex_refreshes_stored_text_and_keyword_search() {
+        let temp = TempStore::new();
+        let source = temp.root.join("reindex.md");
+        std::fs::write(&source, "old searchable text").unwrap();
+        let mut store = temp.open();
+        let (metadata, _, _) =
+            save_document(&mut store, extract_document(&source).unwrap()).unwrap();
+
+        std::fs::write(&source, "new refreshed material").unwrap();
+        let updated = reindex_document(&mut store, &metadata.id, "default").unwrap();
+
+        assert_eq!(updated.id, metadata.id);
+        assert_eq!(
+            load_document(&store, &metadata.id)
+                .unwrap()
+                .unwrap()
+                .content,
+            "new refreshed material"
+        );
+        assert!(search_documents(&store, "old").unwrap().is_empty());
+        assert_eq!(search_documents(&store, "refreshed").unwrap().len(), 1);
+    }
+
+    #[test]
     fn changed_source_that_matches_another_document_removes_its_old_index_entry() {
         let temp = TempStore::new();
         let original = temp.root.join("original.txt");
@@ -1086,7 +1586,7 @@ mod tests {
         assert_eq!(duplicate.id, canonical.id);
         assert_eq!(removed_id.as_deref(), Some(old.id.as_str()));
         assert!(load_document(&store, &old.id).unwrap().is_none());
-        assert_eq!(list_documents(&store).unwrap().len(), 1);
+        assert_eq!(list_documents(&store, None).unwrap().len(), 1);
         assert_eq!(search_documents(&store, "old").unwrap().len(), 0);
         assert_eq!(search_documents(&store, "shared").unwrap().len(), 1);
     }

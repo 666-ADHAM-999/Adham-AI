@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 static DATABASE_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,6 +434,47 @@ impl HistoryStore {
                 })?;
             transaction.commit().map_err(|error| {
                 format!("Could not finish chat attachments and search migration: {error}")
+            })?;
+        }
+        if version < 9 {
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| {
+                    format!("Could not begin knowledge base storage migration: {error}")
+                })?;
+            transaction
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS knowledge_bases (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 80),
+                        created_at INTEGER NOT NULL CHECK(created_at >= 0),
+                        updated_at INTEGER NOT NULL CHECK(updated_at >= created_at)
+                    );
+                    INSERT OR IGNORE INTO knowledge_bases (id, name, created_at, updated_at)
+                    VALUES ('default', 'My Knowledge Base', 0, 0);
+                    CREATE TABLE IF NOT EXISTS knowledge_base_documents (
+                        knowledge_base_id TEXT NOT NULL
+                            REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+                        document_id TEXT NOT NULL
+                            REFERENCES documents(id) ON DELETE CASCADE,
+                        linked_at INTEGER NOT NULL CHECK(linked_at >= 0),
+                        PRIMARY KEY(knowledge_base_id, document_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS knowledge_base_documents_document
+                        ON knowledge_base_documents(document_id);
+                    INSERT OR IGNORE INTO knowledge_base_documents
+                        (knowledge_base_id, document_id, linked_at)
+                    SELECT 'default', id, imported_at FROM documents;",
+                )
+                .map_err(|error| format!("Could not create knowledge base storage: {error}"))?;
+            transaction
+                .pragma_update(None, "user_version", 9)
+                .map_err(|error| {
+                    format!("Could not record knowledge base schema version: {error}")
+                })?;
+            transaction.commit().map_err(|error| {
+                format!("Could not finish knowledge base storage migration: {error}")
             })?;
         }
         Ok(())
@@ -1301,7 +1342,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         let table_count: i64 = store
             .connection
@@ -1345,6 +1386,70 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_base_migration_preserves_existing_documents_in_default_collection() {
+        let database = TestDatabase::new();
+        {
+            let store = database.open();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO documents (
+                        id, original_filename, source_path, file_type, file_size,
+                        imported_at, fingerprint, indexing_status
+                     ) VALUES ('legacy-doc', 'legacy.txt', '/tmp/legacy.txt', 'txt',
+                               12, 12, 'legacy-fingerprint', 'indexed')",
+                    [],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO document_contents (document_id, extracted_text)
+                     VALUES ('legacy-doc', 'legacy content')",
+                    [],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "INSERT INTO document_search (document_id, filename, content)
+                     VALUES ('legacy-doc', 'legacy.txt', 'legacy content')",
+                    [],
+                )
+                .unwrap();
+            store
+                .connection
+                .execute_batch(
+                    "DROP TABLE knowledge_base_documents;
+                     DROP TABLE knowledge_bases;
+                     PRAGMA user_version = 8;",
+                )
+                .unwrap();
+        }
+
+        let store = database.open();
+        let link_count: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM knowledge_base_documents
+                 WHERE knowledge_base_id = 'default' AND document_id = 'legacy-doc'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(link_count, 1);
+        let content: String = store
+            .connection
+            .query_row(
+                "SELECT extracted_text FROM document_contents WHERE document_id = 'legacy-doc'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "legacy content");
+    }
+
+    #[test]
     fn schema_migrates_version_seven_with_conversations_and_builds_search_index() {
         let database = TestDatabase::new();
         let expected = conversation("saved-before-chat-search", 9);
@@ -1368,7 +1473,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(
             store.load_conversation(&expected.id).unwrap(),
             Some(expected.clone())
@@ -1419,7 +1524,7 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 8);
+            assert_eq!(version, 9);
             let deep_think_columns: i64 = store
                 .connection
                 .query_row(
@@ -1533,7 +1638,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let tombstones_exist: i64 = store
             .connection
             .query_row(
@@ -1608,7 +1713,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(
             store.load_conversation("saved-before-documents").unwrap(),
             Some(expected)
@@ -1653,7 +1758,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(
             store
                 .load_conversation("saved-before-context-snapshots")

@@ -24,6 +24,12 @@ pub(super) fn load_models_task(client: &OllamaClient, request_id: u64) -> Task<M
     })
 }
 
+pub(super) fn load_knowledge_bases_task(request_id: u64) -> Task<Message> {
+    Task::perform(documents::load_knowledge_bases_async(), move |result| {
+        Message::KnowledgeBasesLoaded { request_id, result }
+    })
+}
+
 fn check_for_updates(app: &mut App) -> Task<Message> {
     if app.update_checking
         || app.update_downloading
@@ -461,6 +467,59 @@ pub(super) fn update(app: &mut App, message: Message) -> Task<Message> {
             return receive_models(app, request_id, result);
         }
         Message::HistoryLoaded(result) => return receive_history(app, result),
+        Message::KnowledgeBasesLoaded { request_id, result } => {
+            return receive_knowledge_bases(app, request_id, result);
+        }
+        Message::RefreshKnowledgeBases => return refresh_knowledge_bases(app),
+        Message::SelectKnowledgeBase(id) => return select_knowledge_base(app, id),
+        Message::KnowledgeBaseNameEdited(name) => app.knowledge_base_name_draft = name,
+        Message::CreateKnowledgeBase => return create_knowledge_base(app),
+        Message::KnowledgeBaseCreated { request_id, result } => {
+            return finish_knowledge_base_creation(app, request_id, result);
+        }
+        Message::BeginRenameKnowledgeBase => {
+            if app.deleting_knowledge_base_id.is_none()
+                && let Some(base) = app.knowledge_bases.iter().find(|base| {
+                    Some(base.id.as_str()) == app.selected_knowledge_base_id.as_deref()
+                })
+            {
+                app.editing_knowledge_base_id = Some(base.id.clone());
+                app.knowledge_base_name_draft = base.name.clone();
+            }
+        }
+        Message::CancelKnowledgeBaseRename => {
+            app.editing_knowledge_base_id = None;
+            app.knowledge_base_name_draft.clear();
+        }
+        Message::SaveKnowledgeBaseRename => return rename_selected_knowledge_base(app),
+        Message::KnowledgeBaseRenamed {
+            request_id,
+            id,
+            name,
+            result,
+        } => finish_knowledge_base_rename(app, request_id, id, name, result),
+        Message::RequestDeleteKnowledgeBase => {
+            if app.deleting_knowledge_base_id.is_none()
+                && app
+                    .selected_knowledge_base_id
+                    .as_ref()
+                    .is_some_and(|id| app.knowledge_bases.iter().any(|base| &base.id == id))
+            {
+                app.pending_knowledge_base_deletion = app.selected_knowledge_base_id.clone();
+                app.document_error = None;
+            }
+        }
+        Message::CancelDeleteKnowledgeBase => {
+            if app.deleting_knowledge_base_id.is_none() {
+                app.pending_knowledge_base_deletion = None;
+            }
+        }
+        Message::ConfirmDeleteKnowledgeBase => return delete_selected_knowledge_base(app),
+        Message::KnowledgeBaseDeleted {
+            request_id,
+            id,
+            result,
+        } => return finish_knowledge_base_deletion(app, request_id, id, result),
         Message::ImportDocuments => return begin_document_picker(app),
         Message::DocumentFilesChosen { request_id, paths } => {
             return receive_document_paths(app, request_id, paths);
@@ -483,6 +542,12 @@ pub(super) fn update(app: &mut App, message: Message) -> Task<Message> {
             query,
             result,
         } => receive_document_search(app, request_id, query, result),
+        Message::ReindexDocument(id) => return reindex_document(app, id),
+        Message::DocumentReindexed {
+            request_id,
+            id,
+            result,
+        } => return finish_document_reindex(app, request_id, id, result),
         Message::SelectDocumentContextMode(mode) => {
             app.document_context_mode = mode;
             app.composer_tools_open = false;
@@ -649,17 +714,65 @@ fn navigate(app: &mut App, page: Page) -> Task<Message> {
         invalidate_document_view_requests(app);
     }
     if page == Page::Documents && previous_page != Page::Documents {
-        app.document_load_request_id = app.document_load_request_id.wrapping_add(1);
-        app.documents_loading = true;
-        let load_task = load_documents_task(app.document_load_request_id);
-        let search_task = if app.document_search_query.trim().is_empty() {
-            Task::none()
-        } else {
-            return_search_task(app)
-        };
-        return Task::batch([load_task, search_task]);
+        return refresh_knowledge_bases(app);
     }
     Task::none()
+}
+
+fn refresh_knowledge_bases(app: &mut App) -> Task<Message> {
+    app.knowledge_base_load_request_id = app.knowledge_base_load_request_id.wrapping_add(1);
+    app.knowledge_bases_loading = true;
+    load_knowledge_bases_task(app.knowledge_base_load_request_id)
+}
+
+fn receive_knowledge_bases(
+    app: &mut App,
+    request_id: u64,
+    result: Result<Vec<documents::KnowledgeBase>, String>,
+) -> Task<Message> {
+    if request_id != app.knowledge_base_load_request_id {
+        return Task::none();
+    }
+    app.knowledge_bases_loading = false;
+    match result {
+        Ok(knowledge_bases) if !knowledge_bases.is_empty() => {
+            app.knowledge_bases = knowledge_bases;
+            let selected_id = app
+                .selected_knowledge_base_id
+                .as_ref()
+                .filter(|id| app.knowledge_bases.iter().any(|base| &base.id == *id))
+                .cloned()
+                .or_else(|| {
+                    app.knowledge_bases
+                        .iter()
+                        .find(|base| base.id == "default")
+                        .or_else(|| app.knowledge_bases.first())
+                        .map(|base| base.id.clone())
+                });
+            let Some(selected_id) = selected_id else {
+                app.document_error = Some("No knowledge base is available.".into());
+                return Task::none();
+            };
+            app.selected_knowledge_base_id = Some(selected_id.clone());
+            app.document_load_request_id = app.document_load_request_id.wrapping_add(1);
+            app.documents_loading = true;
+            let load_documents = load_documents_task(app.document_load_request_id, selected_id);
+            let search = if app.document_search_query.trim().is_empty() {
+                Task::none()
+            } else {
+                return_search_task(app)
+            };
+            Task::batch([load_documents, search])
+        }
+        Ok(_) => {
+            app.document_error = Some("No knowledge base is available.".into());
+            Task::none()
+        }
+        Err(error) => {
+            app.document_error = Some(error);
+            Task::none()
+        }
+    }
 }
 
 fn invalidate_document_view_requests(app: &mut App) {
@@ -669,10 +782,194 @@ fn invalidate_document_view_requests(app: &mut App) {
     app.document_search_loading = false;
 }
 
-fn load_documents_task(request_id: u64) -> Task<Message> {
-    Task::perform(documents::load_documents_async(), move |result| {
-        Message::DocumentsLoaded { request_id, result }
-    })
+fn load_documents_task(request_id: u64, knowledge_base_id: String) -> Task<Message> {
+    Task::perform(
+        documents::load_documents_async(Some(knowledge_base_id)),
+        move |result| Message::DocumentsLoaded { request_id, result },
+    )
+}
+
+fn select_knowledge_base(app: &mut App, id: String) -> Task<Message> {
+    if !app.knowledge_bases.iter().any(|base| base.id == id)
+        || app.selected_knowledge_base_id.as_deref() == Some(id.as_str())
+    {
+        return Task::none();
+    }
+    app.selected_knowledge_base_id = Some(id.clone());
+    app.documents.clear();
+    app.selected_document_id = None;
+    app.selected_document_text = None;
+    app.document_search_results.clear();
+    app.document_detail_request_id = app.document_detail_request_id.wrapping_add(1);
+    app.document_search_request_id = app.document_search_request_id.wrapping_add(1);
+    app.document_detail_loading = false;
+    app.document_search_loading = false;
+    app.selected_document_context_ids.clear();
+    if let Some(conversation_id) = app.selected_conversation_id.clone() {
+        app.conversation_document_contexts.insert(
+            conversation_id,
+            ChatDocumentContext {
+                mode: app.document_context_mode,
+                selected_document_ids: app.selected_document_context_ids.clone(),
+            },
+        );
+    }
+    app.document_error = None;
+    app.document_notice = None;
+    app.document_load_request_id = app.document_load_request_id.wrapping_add(1);
+    app.documents_loading = true;
+    let load_documents = load_documents_task(app.document_load_request_id, id);
+    let search = if app.document_search_query.trim().is_empty() {
+        Task::none()
+    } else {
+        return_search_task(app)
+    };
+    Task::batch([load_documents, search])
+}
+
+fn create_knowledge_base(app: &mut App) -> Task<Message> {
+    if app.knowledge_bases_loading || app.deleting_knowledge_base_id.is_some() {
+        return Task::none();
+    }
+    app.knowledge_base_request_id = app.knowledge_base_request_id.wrapping_add(1);
+    app.knowledge_bases_loading = true;
+    app.document_error = None;
+    app.document_notice = None;
+    let request_id = app.knowledge_base_request_id;
+    Task::perform(
+        documents::create_knowledge_base_async(app.knowledge_base_name_draft.clone()),
+        move |result| Message::KnowledgeBaseCreated { request_id, result },
+    )
+}
+
+fn finish_knowledge_base_creation(
+    app: &mut App,
+    request_id: u64,
+    result: Result<documents::KnowledgeBase, String>,
+) -> Task<Message> {
+    if request_id != app.knowledge_base_request_id {
+        return Task::none();
+    }
+    app.knowledge_bases_loading = false;
+    match result {
+        Ok(base) => {
+            let id = base.id.clone();
+            app.knowledge_bases.push(base);
+            app.knowledge_base_name_draft.clear();
+            app.document_notice = Some("Knowledge base created.".into());
+            select_knowledge_base(app, id)
+        }
+        Err(error) => {
+            app.document_error = Some(error);
+            Task::none()
+        }
+    }
+}
+
+fn rename_selected_knowledge_base(app: &mut App) -> Task<Message> {
+    if app.knowledge_bases_loading || app.deleting_knowledge_base_id.is_some() {
+        return Task::none();
+    }
+    let Some(id) = app.editing_knowledge_base_id.clone() else {
+        return Task::none();
+    };
+    let name = app.knowledge_base_name_draft.trim().to_owned();
+    app.knowledge_base_request_id = app.knowledge_base_request_id.wrapping_add(1);
+    app.knowledge_bases_loading = true;
+    app.document_error = None;
+    let request_id = app.knowledge_base_request_id;
+    Task::perform(
+        documents::rename_knowledge_base_async(id.clone(), name.clone()),
+        move |result| Message::KnowledgeBaseRenamed {
+            request_id,
+            id,
+            name,
+            result,
+        },
+    )
+}
+
+fn finish_knowledge_base_rename(
+    app: &mut App,
+    request_id: u64,
+    id: String,
+    name: String,
+    result: Result<(), String>,
+) {
+    if request_id != app.knowledge_base_request_id {
+        return;
+    }
+    app.knowledge_bases_loading = false;
+    match result {
+        Ok(()) => {
+            if let Some(base) = app.knowledge_bases.iter_mut().find(|base| base.id == id) {
+                base.name = name.trim().to_owned();
+                base.updated_at = history::now_millis();
+            }
+            app.editing_knowledge_base_id = None;
+            app.knowledge_base_name_draft.clear();
+            app.document_error = None;
+            app.document_notice = Some("Knowledge base renamed.".into());
+        }
+        Err(error) => app.document_error = Some(error),
+    }
+}
+
+fn delete_selected_knowledge_base(app: &mut App) -> Task<Message> {
+    if app.knowledge_bases_loading || app.deleting_knowledge_base_id.is_some() {
+        return Task::none();
+    }
+    let Some(id) = app.pending_knowledge_base_deletion.clone() else {
+        return Task::none();
+    };
+    app.knowledge_base_request_id = app.knowledge_base_request_id.wrapping_add(1);
+    app.deleting_knowledge_base_id = Some(id.clone());
+    app.document_error = None;
+    let request_id = app.knowledge_base_request_id;
+    Task::perform(
+        documents::delete_knowledge_base_async(id.clone()),
+        move |result| Message::KnowledgeBaseDeleted {
+            request_id,
+            id,
+            result,
+        },
+    )
+}
+
+fn finish_knowledge_base_deletion(
+    app: &mut App,
+    request_id: u64,
+    id: String,
+    result: Result<(), String>,
+) -> Task<Message> {
+    if request_id != app.knowledge_base_request_id
+        || app.deleting_knowledge_base_id.as_deref() != Some(id.as_str())
+    {
+        return Task::none();
+    }
+    app.deleting_knowledge_base_id = None;
+    app.pending_knowledge_base_deletion = None;
+    match result {
+        Ok(()) => {
+            app.knowledge_bases.retain(|base| base.id != id);
+            app.knowledge_base_name_draft.clear();
+            app.editing_knowledge_base_id = None;
+            app.document_notice = Some("Knowledge base deleted.".into());
+            if app.selected_knowledge_base_id.as_deref() == Some(id.as_str()) {
+                app.selected_knowledge_base_id = None;
+                let Some(next_id) = app.knowledge_bases.first().map(|base| base.id.clone()) else {
+                    app.document_error = Some("No knowledge base remains available.".into());
+                    return Task::none();
+                };
+                return select_knowledge_base(app, next_id);
+            }
+            Task::none()
+        }
+        Err(error) => {
+            app.document_error = Some(error);
+            Task::none()
+        }
+    }
 }
 
 fn receive_documents(
@@ -687,6 +984,13 @@ fn receive_documents(
     match result {
         Ok(documents) => {
             app.documents = documents;
+            if let Some(base) = app
+                .knowledge_bases
+                .iter_mut()
+                .find(|base| Some(base.id.as_str()) == app.selected_knowledge_base_id.as_deref())
+            {
+                base.document_count = app.documents.len();
+            }
             if app
                 .selected_document_id
                 .as_ref()
@@ -706,8 +1010,13 @@ fn begin_document_picker(app: &mut App) -> Task<Message> {
     if app.document_importing {
         return Task::none();
     }
+    let Some(knowledge_base_id) = app.selected_knowledge_base_id.clone() else {
+        app.document_error = Some("Create or select a knowledge base before importing.".into());
+        return Task::none();
+    };
     app.document_import_request_id = app.document_import_request_id.wrapping_add(1);
     let request_id = app.document_import_request_id;
+    app.document_import_knowledge_base_id = Some(knowledge_base_id);
     app.document_importing = true;
     app.document_error = None;
     app.document_notice = None;
@@ -746,15 +1055,22 @@ fn receive_document_paths(
     };
     let Some(paths) = paths else {
         app.document_importing = false;
+        app.document_import_knowledge_base_id = None;
         return Task::none();
     };
     if paths.is_empty() {
         app.document_importing = false;
         return Task::none();
     }
-    Task::perform(documents::import_paths_async(paths), move |result| {
-        Message::DocumentsImported { request_id, result }
-    })
+    let Some(knowledge_base_id) = app.document_import_knowledge_base_id.clone() else {
+        app.document_importing = false;
+        app.document_error = Some("Select a knowledge base before importing documents.".into());
+        return Task::none();
+    };
+    Task::perform(
+        documents::import_paths_async(paths, knowledge_base_id),
+        move |result| Message::DocumentsImported { request_id, result },
+    )
 }
 
 fn receive_document_import(
@@ -766,6 +1082,7 @@ fn receive_document_import(
         return Task::none();
     }
     app.document_importing = false;
+    app.document_import_knowledge_base_id = None;
     match result {
         Ok(outcome) => {
             if !outcome.documents.is_empty() || !outcome.removed_ids.is_empty() {
@@ -802,6 +1119,13 @@ fn receive_document_import(
                     .cmp(&left.imported_at)
                     .then_with(|| left.id.cmp(&right.id))
             });
+            if let Some(base) = app
+                .knowledge_bases
+                .iter_mut()
+                .find(|base| Some(base.id.as_str()) == app.selected_knowledge_base_id.as_deref())
+            {
+                base.document_count = app.documents.len();
+            }
             let mut details = Vec::new();
             if outcome.imported > 0 {
                 details.push(format!("Imported {} document(s)", outcome.imported));
@@ -905,17 +1229,22 @@ fn start_document_search(app: &mut App, query: String) -> Task<Message> {
 }
 
 fn return_search_task(app: &mut App) -> Task<Message> {
+    let Some(knowledge_base_id) = app.selected_knowledge_base_id.clone() else {
+        app.document_search_loading = false;
+        return Task::none();
+    };
     app.document_search_request_id = app.document_search_request_id.wrapping_add(1);
     app.document_search_loading = true;
     let request_id = app.document_search_request_id;
     let query = app.document_search_query.clone();
-    Task::perform(documents::search_async(query.clone()), move |result| {
-        Message::DocumentSearchLoaded {
+    Task::perform(
+        documents::search_async(query.clone(), knowledge_base_id),
+        move |result| Message::DocumentSearchLoaded {
             request_id,
             query,
             result,
-        }
-    })
+        },
+    )
 }
 
 fn receive_document_search(
@@ -940,6 +1269,78 @@ fn receive_document_search(
     }
 }
 
+fn reindex_document(app: &mut App, id: String) -> Task<Message> {
+    if app.reindexing_document_id.is_some()
+        || !app.documents.iter().any(|document| document.id == id)
+    {
+        return Task::none();
+    }
+    let Some(knowledge_base_id) = app.selected_knowledge_base_id.clone() else {
+        app.document_error = Some("Select a knowledge base before re-indexing.".into());
+        return Task::none();
+    };
+    app.document_reindex_request_id = app.document_reindex_request_id.wrapping_add(1);
+    app.reindexing_document_id = Some(id.clone());
+    app.document_error = None;
+    app.document_notice = None;
+    let request_id = app.document_reindex_request_id;
+    Task::perform(
+        documents::reindex_async(id.clone(), knowledge_base_id),
+        move |result| Message::DocumentReindexed {
+            request_id,
+            id,
+            result,
+        },
+    )
+}
+
+fn finish_document_reindex(
+    app: &mut App,
+    request_id: u64,
+    id: String,
+    result: Result<DocumentMetadata, String>,
+) -> Task<Message> {
+    if request_id != app.document_reindex_request_id
+        || app.reindexing_document_id.as_deref() != Some(id.as_str())
+    {
+        return Task::none();
+    }
+    app.reindexing_document_id = None;
+    match result {
+        Ok(metadata) => {
+            let selected = app.selected_document_id.as_deref() == Some(id.as_str());
+            app.documents
+                .retain(|document| document.id != id && document.id != metadata.id);
+            app.documents.push(metadata.clone());
+            app.documents.sort_by(|left, right| {
+                right
+                    .imported_at
+                    .cmp(&left.imported_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            if selected {
+                for selected_id in &mut app.selected_document_context_ids {
+                    if selected_id == &id {
+                        *selected_id = metadata.id.clone();
+                    }
+                }
+                app.selected_document_id = Some(metadata.id.clone());
+                app.document_notice = Some("Document re-indexed locally.".into());
+                return select_document(app, metadata.id);
+            }
+            if !app.document_search_query.trim().is_empty() {
+                return return_search_task(app);
+            }
+            app.document_notice = Some("Document re-indexed locally.".into());
+            Task::none()
+        }
+        Err(error) => {
+            app.document_error = Some(error);
+            Task::none()
+        }
+    }
+}
+
 fn remove_document(app: &mut App) -> Task<Message> {
     if app.removing_document_id.is_some() {
         return Task::none();
@@ -947,11 +1348,15 @@ fn remove_document(app: &mut App) -> Task<Message> {
     let Some(id) = app.pending_document_removal.clone() else {
         return Task::none();
     };
+    let Some(knowledge_base_id) = app.selected_knowledge_base_id.clone() else {
+        return Task::none();
+    };
     app.removing_document_id = Some(id.clone());
     app.document_error = None;
-    Task::perform(documents::delete_async(id.clone()), move |result| {
-        Message::DocumentRemoved { id, result }
-    })
+    Task::perform(
+        documents::delete_async(id.clone(), knowledge_base_id),
+        move |result| Message::DocumentRemoved { id, result },
+    )
 }
 
 fn finish_document_removal(app: &mut App, id: String, result: Result<(), String>) -> Task<Message> {
@@ -963,7 +1368,15 @@ fn finish_document_removal(app: &mut App, id: String, result: Result<(), String>
     match result {
         Ok(()) => {
             app.documents.retain(|document| document.id != id);
-            forget_document_context(app, &id);
+            if let Some(base) = app
+                .knowledge_bases
+                .iter_mut()
+                .find(|base| Some(base.id.as_str()) == app.selected_knowledge_base_id.as_deref())
+            {
+                base.document_count = app.documents.len();
+            }
+            app.selected_document_context_ids
+                .retain(|document_id| document_id != &id);
             app.document_search_results
                 .retain(|result| result.document_id != id);
             if app.selected_document_id.as_deref() == Some(id.as_str()) {
@@ -2065,11 +2478,12 @@ fn start_chat(
         let event_conversation_id = conversation_id.clone();
         let selected_ids = match context.mode {
             DocumentContextMode::NoDocuments => None,
-            DocumentContextMode::AllDocuments => None,
-            DocumentContextMode::SelectedDocuments => Some(context.selected_document_ids.clone()),
+            DocumentContextMode::AllDocuments | DocumentContextMode::SelectedDocuments => {
+                Some(context.selected_document_ids.clone())
+            }
         };
         Task::perform(
-            documents::retrieve_async(prompt, selected_ids, 4),
+            documents::retrieve_async(prompt, selected_ids, None, 4),
             move |result| Message::DocumentContextLoaded {
                 request_id,
                 assistant_message_id,
@@ -2135,7 +2549,15 @@ fn make_chat_stream_task(
 fn current_document_context(app: &App) -> ChatDocumentContext {
     ChatDocumentContext {
         mode: app.document_context_mode,
-        selected_document_ids: app.selected_document_context_ids.clone(),
+        selected_document_ids: match app.document_context_mode {
+            DocumentContextMode::NoDocuments => Vec::new(),
+            DocumentContextMode::AllDocuments => app
+                .documents
+                .iter()
+                .map(|document| document.id.clone())
+                .collect(),
+            DocumentContextMode::SelectedDocuments => app.selected_document_context_ids.clone(),
+        },
     }
 }
 
@@ -2819,11 +3241,15 @@ fn select_loaded_conversation(app: &mut App, conversation: Conversation) {
         })
         .unwrap_or_default();
     app.document_context_mode = context.mode;
-    app.selected_document_context_ids = context
-        .selected_document_ids
-        .into_iter()
-        .filter(|id| app.documents.iter().any(|document| &document.id == id))
-        .collect();
+    app.selected_document_context_ids = if context.mode == DocumentContextMode::SelectedDocuments {
+        context
+            .selected_document_ids
+            .into_iter()
+            .filter(|id| app.documents.iter().any(|document| &document.id == id))
+            .collect()
+    } else {
+        Vec::new()
+    };
     app.selected_conversation_id = Some(conversation.id.clone());
     app.page = crate::app::Page::Chat;
     app.pending_delete_conversation = None;
@@ -4682,6 +5108,51 @@ mod tests {
                 .unwrap()
                 .contains("No matching passages")
         );
+    }
+
+    #[test]
+    fn changing_knowledge_bases_clears_stale_document_selection_before_loading() {
+        let mut app = ready_app();
+        app.page = Page::Documents;
+        app.knowledge_bases = vec![
+            crate::documents::KnowledgeBase {
+                id: "default".into(),
+                name: "Default".into(),
+                created_at: 0,
+                updated_at: 0,
+                document_count: 1,
+            },
+            crate::documents::KnowledgeBase {
+                id: "research".into(),
+                name: "Research".into(),
+                created_at: 1,
+                updated_at: 1,
+                document_count: 0,
+            },
+        ];
+        app.selected_knowledge_base_id = Some("default".into());
+        app.documents = vec![DocumentMetadata {
+            id: "old-doc".into(),
+            original_filename: "old.txt".into(),
+            source_path: "/old.txt".into(),
+            file_type: "txt".into(),
+            file_size: 10,
+            imported_at: 1,
+            fingerprint: "old-hash".into(),
+            indexing_status: "indexed".into(),
+        }];
+        app.selected_document_id = Some("old-doc".into());
+        app.selected_document_context_ids = vec!["old-doc".into()];
+        app.document_context_mode = DocumentContextMode::SelectedDocuments;
+
+        let task = update(&mut app, Message::SelectKnowledgeBase("research".into()));
+        drop(task);
+
+        assert_eq!(app.selected_knowledge_base_id.as_deref(), Some("research"));
+        assert!(app.documents.is_empty());
+        assert!(app.selected_document_id.is_none());
+        assert!(app.selected_document_context_ids.is_empty());
+        assert!(app.documents_loading);
     }
 
     #[test]

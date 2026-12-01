@@ -10,7 +10,7 @@ use crate::app::{
     Page,
 };
 use crate::components;
-use crate::documents::{DocumentMetadata, SearchResult};
+use crate::documents::{DocumentMetadata, KnowledgeBase, SearchResult};
 use crate::icons::{self, Icon};
 use crate::markdown;
 use crate::media::{BackendStatus, MediaImage};
@@ -31,6 +31,13 @@ pub(super) struct ModelManagerView<'a> {
 const CHAT_SCROLL_ID: &str = "chat-messages";
 
 fn documents_page<'a>(
+    knowledge_bases: &'a [KnowledgeBase],
+    selected_knowledge_base_id: Option<&'a str>,
+    knowledge_bases_loading: bool,
+    knowledge_base_name_draft: &'a str,
+    editing_knowledge_base_id: Option<&'a str>,
+    pending_knowledge_base_deletion: Option<&'a str>,
+    deleting_knowledge_base_id: Option<&'a str>,
     documents: &'a [DocumentMetadata],
     selected_document_id: Option<&'a str>,
     selected_document_text: Option<&'a str>,
@@ -43,10 +50,99 @@ fn documents_page<'a>(
     importing: bool,
     pending_removal: Option<&'a str>,
     removing_id: Option<&'a str>,
+    reindexing_id: Option<&'a str>,
     error: Option<&'a str>,
     notice: Option<&'a str>,
     colors: Colors,
 ) -> Element<'a, Message> {
+    let selected_knowledge_base = selected_knowledge_base_id
+        .and_then(|id| knowledge_bases.iter().find(|base| base.id == id))
+        .cloned();
+    let knowledge_base_selector: Element<'a, Message> = if knowledge_bases_loading {
+        text("Loading knowledge bases…")
+            .size(12)
+            .color(colors.muted)
+            .into()
+    } else if knowledge_bases.is_empty() {
+        text("No knowledge bases available.")
+            .size(12)
+            .color(colors.muted)
+            .into()
+    } else {
+        pick_list(
+            knowledge_bases.to_vec(),
+            selected_knowledge_base,
+            |base: KnowledgeBase| Message::SelectKnowledgeBase(base.id),
+        )
+        .width(Length::Fill)
+        .into()
+    };
+    let editing_knowledge_base = editing_knowledge_base_id.is_some();
+    let knowledge_base_name_controls = row![
+        text_input(
+            if editing_knowledge_base {
+                "Knowledge base name"
+            } else {
+                "New knowledge base name"
+            },
+            knowledge_base_name_draft
+        )
+        .on_input(Message::KnowledgeBaseNameEdited)
+        .padding([9, 10])
+        .size(12),
+        button(text(if editing_knowledge_base {
+            "Save name"
+        } else {
+            "Create"
+        }))
+        .on_press(if editing_knowledge_base {
+            Message::SaveKnowledgeBaseRename
+        } else {
+            Message::CreateKnowledgeBase
+        })
+        .padding([8, 12]),
+        if editing_knowledge_base {
+            button(text("Cancel"))
+                .on_press(Message::CancelKnowledgeBaseRename)
+                .padding([8, 12])
+        } else {
+            button(text("Rename"))
+                .on_press(Message::BeginRenameKnowledgeBase)
+                .padding([8, 12])
+        },
+        button(text("Delete"))
+            .on_press(Message::RequestDeleteKnowledgeBase)
+            .padding([8, 12])
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let knowledge_base_confirmation: Element<'a, Message> = if let Some(id) =
+        pending_knowledge_base_deletion
+        && let Some(base) = knowledge_bases.iter().find(|base| base.id == id)
+    {
+        let deleting = deleting_knowledge_base_id == Some(id);
+        column![
+                text(format!(
+                    "Delete “{}” and remove its documents from local storage when they are not shared by another knowledge base?",
+                    base.name
+                ))
+                .size(12)
+                .color(colors.foreground),
+                row![
+                    button(text(if deleting { "Deleting…" } else { "Confirm delete" }))
+                        .on_press_maybe((!deleting).then_some(Message::ConfirmDeleteKnowledgeBase))
+                        .padding([8, 12]),
+                    button(text("Cancel"))
+                        .on_press_maybe((!deleting).then_some(Message::CancelDeleteKnowledgeBase))
+                        .padding([8, 12])
+                ]
+                .spacing(6)
+            ]
+            .spacing(6)
+            .into()
+    } else {
+        column![].into()
+    };
     let search_content: Element<'a, Message> = if !search_query.trim().is_empty() {
         if search_loading {
             text("Searching local documents…")
@@ -116,9 +212,10 @@ fn documents_page<'a>(
                     column![
                         text(title).size(12).color(colors.foreground),
                         text(format!(
-                            "{} · {} · Indexed",
+                            "{} · {} · {}",
                             document.file_type.to_ascii_uppercase(),
-                            format_size(document.file_size)
+                            format_size(document.file_size),
+                            document.indexing_status
                         ))
                         .size(10)
                         .color(colors.muted)
@@ -151,6 +248,14 @@ fn documents_page<'a>(
                     row![
                         select,
                         components::icon_button(
+                            Icon::Refresh,
+                            "Re-index document",
+                            (reindexing_id != Some(document.id.as_str()))
+                                .then_some(Message::ReindexDocument(document.id.clone())),
+                            false,
+                            colors,
+                        ),
+                        components::icon_button(
                             Icon::Trash,
                             "Remove document",
                             Some(Message::RequestRemoveDocument(document.id.clone())),
@@ -180,6 +285,14 @@ fn documents_page<'a>(
                     .color(colors.foreground),
                 iced::widget::Space::new().width(Length::Fill),
                 components::icon_button(
+                    Icon::Refresh,
+                    "Re-index document",
+                    (reindexing_id != Some(document.id.as_str()))
+                        .then_some(Message::ReindexDocument(document.id.clone())),
+                    false,
+                    colors,
+                ),
+                components::icon_button(
                     Icon::Trash,
                     "Remove document",
                     Some(Message::RequestRemoveDocument(document.id.clone())),
@@ -189,9 +302,10 @@ fn documents_page<'a>(
             ]
             .align_y(Alignment::Center),
             text(format!(
-                "{} · {} · Indexed locally",
+                "{} · {} · {} locally",
                 document.file_type.to_ascii_uppercase(),
-                format_size(document.file_size)
+                format_size(document.file_size),
+                document.indexing_status
             ))
             .size(10)
             .color(colors.muted),
@@ -296,11 +410,23 @@ fn documents_page<'a>(
             import_button
         ]
         .align_y(Alignment::Center),
-        text(
-            "Browse and search locally stored text. Chat retrieval is not included in this phase."
-        )
+        text("Documents stay in local storage. Relevant excerpts are sent to Ollama only when you use them in chat.")
         .size(12)
         .color(colors.muted),
+        row![
+            text("Knowledge base").size(12).color(colors.muted),
+            knowledge_base_selector,
+            components::icon_button(
+                Icon::Refresh,
+                "Refresh knowledge bases",
+                (!knowledge_bases_loading).then_some(Message::RefreshKnowledgeBases),
+                false,
+                colors,
+            )
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        knowledge_base_name_controls,
         row![
             components::icon_button(Icon::Search, "Search local documents", None, false, colors),
             text_input("Search documents…", search_query)
@@ -341,6 +467,7 @@ fn documents_page<'a>(
         .spacing(12)
         .height(Length::Fill),
         removal_confirmation,
+        knowledge_base_confirmation,
         if importing {
             text("Importing and indexing documents locally…")
                 .size(11)
@@ -406,6 +533,13 @@ pub(super) fn view<'a>(
     history_loaded: bool,
     document_context_mode: DocumentContextMode,
     selected_document_context_ids: &'a [String],
+    knowledge_bases: &'a [KnowledgeBase],
+    selected_knowledge_base_id: Option<&'a str>,
+    knowledge_bases_loading: bool,
+    knowledge_base_name_draft: &'a str,
+    editing_knowledge_base_id: Option<&'a str>,
+    pending_knowledge_base_deletion: Option<&'a str>,
+    deleting_knowledge_base_id: Option<&'a str>,
     documents: &'a [DocumentMetadata],
     selected_document_id: Option<&'a str>,
     selected_document_text: Option<&'a str>,
@@ -417,6 +551,7 @@ pub(super) fn view<'a>(
     document_importing: bool,
     pending_document_removal: Option<&'a str>,
     removing_document_id: Option<&'a str>,
+    reindexing_document_id: Option<&'a str>,
     document_error: Option<&'a str>,
     document_notice: Option<&'a str>,
     media_backend_status: &'a BackendStatus,
@@ -472,6 +607,13 @@ pub(super) fn view<'a>(
             colors,
         ),
         Page::Documents => documents_page(
+            knowledge_bases,
+            selected_knowledge_base_id,
+            knowledge_bases_loading,
+            knowledge_base_name_draft,
+            editing_knowledge_base_id,
+            pending_knowledge_base_deletion,
+            deleting_knowledge_base_id,
             documents,
             selected_document_id,
             selected_document_text,
@@ -484,6 +626,7 @@ pub(super) fn view<'a>(
             document_importing,
             pending_document_removal,
             removing_document_id,
+            reindexing_document_id,
             document_error,
             document_notice,
             colors,
