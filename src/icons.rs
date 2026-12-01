@@ -17,6 +17,8 @@ pub(super) enum Icon {
     SidebarCollapse,
     SidebarExpand,
     Plus,
+    Paperclip,
+    Pin,
     Check,
     Edit,
     Trash,
@@ -51,6 +53,10 @@ pub(super) fn view(icon: Icon, color: Color, size: f32) -> Element<'static, Mess
             r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m3-8 3-3m-3 3 3 3"/>"#
         }
         Icon::Plus => r#"<path d="M12 5v14M5 12h14"/>"#,
+        Icon::Paperclip => {
+            r#"<path d="m21.4 11.6-8.5 8.5a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/>"#
+        }
+        Icon::Pin => r#"<path d="m16 3 5 5-4 1-4 4-1 6-2-2-4 4-2-2 4-4-2-2 6-1 4-4z"/>"#,
         Icon::Check => r#"<path d="m5 12 4 4L19 6"/>"#,
         Icon::Edit => {
             r#"<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/>"#

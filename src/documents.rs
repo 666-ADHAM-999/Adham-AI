@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) const MAX_DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub(super) const MAX_CHAT_ATTACHMENT_COUNT: usize = 8;
+pub(super) const MAX_CHAT_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_CHAT_IMAGE_PIXELS: u64 = 20_000_000;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 20 * 1024 * 1024;
 const HIGHLIGHT_START: &str = "\u{e000}";
 const HIGHLIGHT_END: &str = "\u{e001}";
@@ -42,6 +45,12 @@ pub(super) struct ImportOutcome {
     pub(super) removed_ids: Vec<String>,
     pub(super) imported: usize,
     pub(super) duplicates: usize,
+    pub(super) errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ChatAttachmentImport {
+    pub(super) attachments: Vec<history::MessageAttachment>,
     pub(super) errors: Vec<String>,
 }
 
@@ -110,6 +119,130 @@ pub(super) async fn import_paths_async(paths: Vec<PathBuf>) -> Result<ImportOutc
     })
     .await
     .map_err(|error| format!("Document import worker failed: {error}"))?
+}
+
+pub(super) async fn extract_chat_attachments_async(
+    paths: Vec<PathBuf>,
+) -> Result<ChatAttachmentImport, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut outcome = ChatAttachmentImport::default();
+        let mut total_bytes = 0u64;
+        for path in paths {
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Attachment")
+                .to_owned();
+            if outcome.attachments.len() >= MAX_CHAT_ATTACHMENT_COUNT {
+                outcome.errors.push(format!(
+                    "{filename}: no more than {MAX_CHAT_ATTACHMENT_COUNT} files can be attached."
+                ));
+                continue;
+            }
+            match extract_chat_attachment(&path) {
+                Ok(attachment) => {
+                    if total_bytes.saturating_add(attachment.size_bytes) > MAX_CHAT_ATTACHMENT_BYTES
+                    {
+                        outcome.errors.push(format!(
+                            "{filename}: attachments exceed the 20 MiB combined limit."
+                        ));
+                        continue;
+                    }
+                    total_bytes = total_bytes.saturating_add(attachment.size_bytes);
+                    outcome.attachments.push(attachment);
+                }
+                Err(error) => outcome.errors.push(format!("{filename}: {error}")),
+            }
+        }
+        Ok(outcome)
+    })
+    .await
+    .map_err(|error| format!("Chat attachment worker failed: {error}"))?
+}
+
+fn extract_chat_attachment(path: &Path) -> Result<history::MessageAttachment, String> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or_else(|| {
+            "Unsupported file type. Choose TXT, Markdown, PDF, PNG, or JPEG.".to_owned()
+        })?
+        .to_ascii_lowercase();
+
+    if matches!(extension.as_str(), "txt" | "md" | "pdf") {
+        let document = extract_document(path)?;
+        let extracted_size = document.content.len() as u64;
+        return Ok(history::MessageAttachment {
+            filename: document.filename,
+            mime_type: match extension.as_str() {
+                "txt" => "text/plain",
+                "md" => "text/markdown",
+                "pdf" => "application/pdf",
+                _ => unreachable!("extensions are validated above"),
+            }
+            .into(),
+            size_bytes: extracted_size,
+            extracted_text: Some(document.content),
+            image_data: None,
+        });
+    }
+
+    let format = match extension.as_str() {
+        "png" => image::ImageFormat::Png,
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        _ => {
+            return Err("Unsupported file type. Choose TXT, Markdown, PDF, PNG, or JPEG.".into());
+        }
+    };
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "The filename is not valid Unicode.".to_owned())?
+        .to_owned();
+    let canonical_path = std::fs::canonicalize(path)
+        .map_err(|_| "Could not access the selected image file.".to_owned())?;
+    let file = std::fs::File::open(canonical_path)
+        .map_err(|_| "Could not open the selected image file.".to_owned())?;
+    let file_size = file
+        .metadata()
+        .map_err(|_| "Could not read image file information.".to_owned())?
+        .len();
+    if file_size == 0 || file_size > MAX_DOCUMENT_BYTES {
+        return Err(format!(
+            "Image must be non-empty and no larger than {} MiB.",
+            MAX_DOCUMENT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity(file_size as usize);
+    file.take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read the selected image file.".to_owned())?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err("Image exceeds the 10 MiB size limit.".into());
+    }
+    let dimensions = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+        .into_dimensions()
+        .map_err(|_| "Image data is malformed or does not match its file extension.".to_owned())?;
+    let pixels = u64::from(dimensions.0).saturating_mul(u64::from(dimensions.1));
+    if pixels == 0 || pixels > MAX_CHAT_IMAGE_PIXELS {
+        return Err("Image dimensions exceed the 20-megapixel safety limit.".into());
+    }
+    image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+        .decode()
+        .map_err(|_| "Image could not be decoded.".to_owned())?;
+
+    Ok(history::MessageAttachment {
+        filename,
+        mime_type: if format == image::ImageFormat::Png {
+            "image/png"
+        } else {
+            "image/jpeg"
+        }
+        .into(),
+        size_bytes: bytes.len() as u64,
+        extracted_text: None,
+        image_data: Some(bytes::Bytes::from(bytes)),
+    })
 }
 
 pub(super) async fn search_async(query: String) -> Result<Vec<SearchResult>, String> {
@@ -676,6 +809,47 @@ mod tests {
                 .unwrap_err()
                 .contains("no readable text")
         );
+    }
+
+    #[test]
+    fn chat_attachment_extraction_validates_documents_images_and_limits() {
+        let temp = TempStore::new();
+        let note = temp.root.join("notes.md");
+        std::fs::write(&note, "# Notes\nlocal content").unwrap();
+        let extracted = extract_chat_attachment(&note).unwrap();
+        assert_eq!(extracted.mime_type, "text/markdown");
+        assert_eq!(
+            extracted.extracted_text.as_deref(),
+            Some("# Notes\nlocal content")
+        );
+        assert!(extracted.image_data.is_none());
+
+        let png_path = temp.root.join("photo.png");
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let png_bytes = png_bytes.into_inner();
+        std::fs::write(&png_path, &png_bytes).unwrap();
+        let image = extract_chat_attachment(&png_path).unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.image_data.as_deref(), Some(png_bytes.as_slice()));
+        assert!(image.extracted_text.is_none());
+
+        let malformed = temp.root.join("malformed.jpg");
+        std::fs::write(&malformed, &png_bytes).unwrap();
+        assert!(
+            extract_chat_attachment(&malformed)
+                .unwrap_err()
+                .contains("does not match")
+        );
+
+        let oversized = temp.root.join("oversized.png");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_DOCUMENT_BYTES + 1)
+            .unwrap();
+        assert!(extract_chat_attachment(&oversized).is_err());
     }
 
     #[test]

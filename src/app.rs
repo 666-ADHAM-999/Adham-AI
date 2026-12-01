@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::{
     components,
     documents::{self, DocumentMetadata, ImportOutcome, SearchResult},
-    history::{self, Conversation, MessageSource},
+    history::{self, Conversation, ConversationSearchResult, MessageAttachment, MessageSource},
     media::{BackendStatus, MediaImage},
     media_process::MediaProcessManager,
     ollama::{
@@ -98,9 +98,38 @@ pub(super) enum Message {
     ToggleSidebar,
     ToggleComposerTools,
     ComposerEdited(text_editor::Action),
+    ChooseChatAttachments,
+    ChatAttachmentFilesChosen {
+        request_id: u64,
+        paths: Option<Vec<std::path::PathBuf>>,
+    },
+    ChatAttachmentsLoaded {
+        request_id: u64,
+        result: Result<documents::ChatAttachmentImport, String>,
+    },
+    RemoveChatAttachment(usize),
+    VisionCapabilityChecked {
+        request_id: u64,
+        model: String,
+        conversation_id: Option<String>,
+        retry_turn_id: Option<u64>,
+        result: Result<bool, OllamaError>,
+    },
     Send,
     StartNewConversation,
     OpenConversation(String),
+    ConversationSearchEdited(String),
+    ConversationSearchLoaded {
+        request_id: u64,
+        query: String,
+        result: Result<Vec<ConversationSearchResult>, String>,
+    },
+    ToggleConversationPinned(String),
+    ConversationPinned {
+        id: String,
+        pinned: bool,
+        result: Result<u64, String>,
+    },
     RequestDeleteConversation(String),
     ConfirmDeleteConversation,
     CancelDeleteConversation,
@@ -301,6 +330,38 @@ pub(super) struct ChatMessage {
     pub(super) selected_document_ids: Vec<String>,
     pub(super) deep_think: bool,
     pub(super) thinking_received: bool,
+    pub(super) attachments: Vec<ChatAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChatAttachment {
+    pub(super) filename: String,
+    pub(super) mime_type: String,
+    pub(super) size_bytes: u64,
+    pub(super) extracted_text: Option<String>,
+    pub(super) image_data: Option<Bytes>,
+}
+
+impl ChatAttachment {
+    pub(super) fn from_stored(attachment: &MessageAttachment) -> Self {
+        Self {
+            filename: attachment.filename.clone(),
+            mime_type: attachment.mime_type.clone(),
+            size_bytes: attachment.size_bytes,
+            extracted_text: attachment.extracted_text.clone(),
+            image_data: attachment.image_data.clone(),
+        }
+    }
+
+    pub(super) fn to_stored(&self) -> MessageAttachment {
+        MessageAttachment {
+            filename: self.filename.clone(),
+            mime_type: self.mime_type.clone(),
+            size_bytes: self.size_bytes,
+            extracted_text: self.extracted_text.clone(),
+            image_data: self.image_data.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +391,13 @@ pub(super) struct App {
     pub(super) theme_mode: ThemeMode,
     pub(super) input: text_editor::Content,
     pub(super) messages: Vec<ChatMessage>,
+    pub(super) chat_attachments: Vec<ChatAttachment>,
+    pub(super) attachment_import_request_id: u64,
+    pub(super) attachment_importing: bool,
+    pub(super) attachment_error: Option<String>,
+    pub(super) attachment_notice: Option<String>,
+    pub(super) vision_check_request_id: u64,
+    pub(super) pending_vision_check: Option<(u64, String, Option<String>, Option<u64>)>,
     pub(super) ollama: OllamaClient,
     pub(super) models: Vec<String>,
     pub(super) selected_model: Option<String>,
@@ -366,6 +434,11 @@ pub(super) struct App {
     pub(super) editing_conversation_id: Option<String>,
     pub(super) conversation_title_draft: String,
     pub(super) saving_conversation_id: Option<String>,
+    pub(super) conversation_search_query: String,
+    pub(super) conversation_search_results: Vec<ConversationSearchResult>,
+    pub(super) conversation_search_request_id: u64,
+    pub(super) conversation_search_loading: bool,
+    pub(super) pinning_conversation_id: Option<String>,
     pub(super) thinking_frame: u8,
     pub(super) documents: Vec<DocumentMetadata>,
     pub(super) selected_document_id: Option<String>,
@@ -451,7 +524,15 @@ impl Default for App {
                 selected_document_ids: Vec::new(),
                 deep_think: false,
                 thinking_received: false,
+                attachments: Vec::new(),
             }],
+            chat_attachments: Vec::new(),
+            attachment_import_request_id: 0,
+            attachment_importing: false,
+            attachment_error: None,
+            attachment_notice: None,
+            vision_check_request_id: 0,
+            pending_vision_check: None,
             ollama: OllamaClient::new(),
             models: Vec::new(),
             selected_model: None,
@@ -488,6 +569,11 @@ impl Default for App {
             editing_conversation_id: None,
             conversation_title_draft: String::new(),
             saving_conversation_id: None,
+            conversation_search_query: String::new(),
+            conversation_search_results: Vec::new(),
+            conversation_search_request_id: 0,
+            conversation_search_loading: false,
+            pinning_conversation_id: None,
             thinking_frame: 0,
             documents: Vec::new(),
             selected_document_id: None,
@@ -628,6 +714,10 @@ impl App {
             &self.conversation_title_draft,
             self.saving_conversation_id.as_deref(),
             self.active_chat.is_none(),
+            &self.conversation_search_query,
+            &self.conversation_search_results,
+            self.conversation_search_loading,
+            self.pinning_conversation_id.as_deref(),
             self.history_error.as_deref(),
             colors,
         );
@@ -654,6 +744,11 @@ impl App {
             self.deep_think_supported == Some(true),
             self.deep_think_enabled,
             self.composer_tools_open,
+            &self.chat_attachments,
+            self.attachment_importing,
+            self.attachment_error.as_deref(),
+            self.attachment_notice.as_deref(),
+            self.pending_vision_check.is_some(),
             self.thinking_assistant_id(),
             self.thinking_frame,
             self.retryable_assistant_id(),
@@ -705,7 +800,10 @@ impl App {
     }
 
     fn retryable_assistant_id(&self) -> Option<u64> {
-        if self.active_chat.is_some() || self.selected_model.is_none() {
+        if self.active_chat.is_some()
+            || self.selected_model.is_none()
+            || self.pending_vision_check.is_some()
+        {
             return None;
         }
 

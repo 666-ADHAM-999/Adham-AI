@@ -6,11 +6,12 @@ use iced::widget::{
 use iced::{Alignment, Background, Element, Length};
 
 use crate::app::{
-    ChatMessage, ChatResponseStatus, DocumentContextMode, Message, ModelStatus, Page,
+    ChatAttachment, ChatMessage, ChatResponseStatus, DocumentContextMode, Message, ModelStatus,
+    Page,
 };
 use crate::components;
 use crate::documents::{DocumentMetadata, SearchResult};
-use crate::icons::Icon;
+use crate::icons::{self, Icon};
 use crate::markdown;
 use crate::media::{BackendStatus, MediaImage};
 use crate::ollama::{OllamaError, PullProgress};
@@ -393,6 +394,11 @@ pub(super) fn view<'a>(
     deep_think_supported: bool,
     deep_think_enabled: bool,
     composer_tools_open: bool,
+    chat_attachments: &'a [ChatAttachment],
+    attachment_importing: bool,
+    attachment_error: Option<&'a str>,
+    attachment_notice: Option<&'a str>,
+    vision_checking: bool,
     thinking_assistant_id: Option<u64>,
     thinking_frame: u8,
     retryable_assistant_id: Option<u64>,
@@ -449,6 +455,11 @@ pub(super) fn view<'a>(
             deep_think_supported,
             deep_think_enabled,
             composer_tools_open,
+            chat_attachments,
+            attachment_importing,
+            attachment_error,
+            attachment_notice,
+            vision_checking,
             thinking_assistant_id,
             thinking_frame,
             retryable_assistant_id,
@@ -759,6 +770,11 @@ fn chat_page<'a>(
     deep_think_supported: bool,
     deep_think_enabled: bool,
     composer_tools_open: bool,
+    chat_attachments: &'a [ChatAttachment],
+    attachment_importing: bool,
+    attachment_error: Option<&'a str>,
+    attachment_notice: Option<&'a str>,
+    vision_checking: bool,
     thinking_assistant_id: Option<u64>,
     thinking_frame: u8,
     retryable_assistant_id: Option<u64>,
@@ -928,9 +944,105 @@ fn chat_page<'a>(
     let think = tooltip::Tooltip::new(think, text(think_hint).size(12), tooltip::Position::Top)
         .delay(std::time::Duration::from_millis(350));
 
+    let attachment_chips = chat_attachments.iter().enumerate().fold(
+        row![].spacing(6),
+        |items, (index, attachment)| {
+            let label = truncate_document_name(&attachment.filename, 24);
+            let preview: Element<'_, Message> = if let Some(bytes) = &attachment.image_data {
+                row![
+                    iced::widget::image::Image::new(iced::widget::image::Handle::from_bytes(
+                        bytes.clone()
+                    ))
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0)),
+                    text(label).size(11).color(colors.foreground)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                row![
+                    icons::view(Icon::FileText, colors.icon, 15.0),
+                    text(label).size(11).color(colors.foreground)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into()
+            };
+            let chip = row![
+                preview,
+                components::icon_button(
+                    Icon::Close,
+                    "Remove attachment",
+                    (!chat_loading && !vision_checking)
+                        .then_some(Message::RemoveChatAttachment(index)),
+                    false,
+                    colors,
+                )
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            items.push(
+                container(chip)
+                    .padding([4, 7])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(colors.hover_surface)),
+                        border: iced::Border {
+                            color: colors.border,
+                            width: 1.0,
+                            radius: 9.0.into(),
+                        },
+                        ..container::Style::default()
+                    }),
+            )
+        },
+    );
+    let attachment_status: Element<'_, Message> = if let Some(error) = attachment_error {
+        text(error).size(11).color(colors.accent).into()
+    } else if let Some(notice) = attachment_notice {
+        text(notice).size(11).color(colors.muted).into()
+    } else if attachment_importing {
+        text("Reading selected files locally…")
+            .size(11)
+            .color(colors.muted)
+            .into()
+    } else if vision_checking {
+        text("Checking whether this model supports images…")
+            .size(11)
+            .color(colors.muted)
+            .into()
+    } else if !chat_attachments.is_empty() {
+        text("File contents are sent only when you submit this message.")
+            .size(11)
+            .color(colors.muted)
+            .into()
+    } else {
+        text("").size(11).into()
+    };
+    let attachment_chips_view: Element<'_, Message> = if chat_attachments.is_empty() {
+        row![].into()
+    } else {
+        scrollable(attachment_chips)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new(),
+            ))
+            .height(Length::Shrink)
+            .into()
+    };
+
     let composer = column![
         composer_options,
+        attachment_chips_view,
+        attachment_status,
         row![
+            components::icon_button(
+                Icon::Paperclip,
+                "Attach TXT, Markdown, PDF, PNG, or JPEG files",
+                (!chat_loading && !attachment_importing && !vision_checking)
+                    .then_some(Message::ChooseChatAttachments),
+                false,
+                colors,
+            ),
             components::icon_button(
                 Icon::Plus,
                 if composer_tools_open {
@@ -980,7 +1092,11 @@ fn chat_page<'a>(
                 components::icon_button(
                     Icon::ArrowUp,
                     "Send message",
-                    (!input.text().trim().is_empty() && selected_model.is_some() && history_loaded)
+                    ((!input.text().trim().is_empty() || !chat_attachments.is_empty())
+                        && selected_model.is_some()
+                        && history_loaded
+                        && !attachment_importing
+                        && !vision_checking)
                         .then_some(Message::Send),
                     true,
                     colors,
@@ -1121,6 +1237,29 @@ fn message_card<'a>(
         && let Some(markdown_content) = message.markdown.as_ref()
     {
         content = content.push(markdown::view(markdown_content, theme_mode));
+    }
+
+    for attachment in &message.attachments {
+        if let Some(bytes) = &attachment.image_data {
+            content = content.push(
+                iced::widget::image::Image::new(iced::widget::image::Handle::from_bytes(
+                    bytes.clone(),
+                ))
+                .width(Length::Fixed(220.0))
+                .height(Length::Fixed(220.0)),
+            );
+        } else {
+            content = content.push(
+                row![
+                    icons::view(Icon::FileText, colors.button_text, 15.0),
+                    text(attachment.filename.as_str())
+                        .size(12)
+                        .color(colors.button_text)
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
     }
 
     if message.response_status == Some(ChatResponseStatus::Failed)

@@ -1,8 +1,9 @@
+use bytes::Bytes;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 static DATABASE_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +13,7 @@ pub(super) struct Conversation {
     pub(super) created_at: u64,
     pub(super) updated_at: u64,
     pub(super) revision: u64,
+    pub(super) pinned: bool,
     pub(super) messages: Vec<StoredMessage>,
 }
 
@@ -34,6 +36,23 @@ pub(super) struct StoredMessage {
     pub(super) selected_document_ids: Vec<String>,
     pub(super) deep_think: bool,
     pub(super) thinking_received: bool,
+    pub(super) attachments: Vec<MessageAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MessageAttachment {
+    pub(super) filename: String,
+    pub(super) mime_type: String,
+    pub(super) size_bytes: u64,
+    pub(super) extracted_text: Option<String>,
+    pub(super) image_data: Option<Bytes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConversationSearchResult {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) excerpt: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +96,7 @@ impl Conversation {
             created_at: now,
             updated_at: now,
             revision: 0,
+            pinned: false,
             messages: Vec::new(),
         }
     }
@@ -344,6 +364,78 @@ impl HistoryStore {
                 format!("Could not finish Deep Think activity migration: {error}")
             })?;
         }
+        if version < 8 {
+            let has_pinned: bool = self
+                .connection
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'pinned'
+                    )",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("Could not inspect conversation pin storage: {error}"))?;
+            let transaction = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| {
+                    format!("Could not begin chat attachments and search migration: {error}")
+                })?;
+            transaction
+                .execute_batch(if has_pinned {
+                    ""
+                } else {
+                    "ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0
+                        CHECK(pinned IN (0, 1));"
+                })
+                .map_err(|error| format!("Could not create conversation pin storage: {error}"))?;
+            transaction
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS message_attachments (
+                        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                        position INTEGER NOT NULL CHECK(position >= 0),
+                        filename TEXT NOT NULL CHECK(length(filename) > 0),
+                        mime_type TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL CHECK(size_bytes BETWEEN 0 AND 20971520),
+                        extracted_text TEXT,
+                        image_data BLOB,
+                        CHECK(
+                            (extracted_text IS NOT NULL AND image_data IS NULL)
+                            OR (extracted_text IS NULL AND image_data IS NOT NULL)
+                        ),
+                        PRIMARY KEY(message_id, position)
+                    );
+                    CREATE VIRTUAL TABLE IF NOT EXISTS conversation_search USING fts5(
+                        conversation_id UNINDEXED,
+                        title,
+                        content,
+                        tokenize = 'unicode61 remove_diacritics 2'
+                    );
+                    INSERT INTO conversation_search (conversation_id, title, content)
+                    SELECT c.id, c.title,
+                           COALESCE((
+                               SELECT group_concat(m.content, ' ')
+                               FROM messages m WHERE m.conversation_id = c.id
+                           ), '')
+                    FROM conversations c
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM conversation_search s WHERE s.conversation_id = c.id
+                    );
+                    CREATE INDEX IF NOT EXISTS conversations_pinned_updated_at
+                        ON conversations(pinned DESC, updated_at DESC, created_at DESC);",
+                )
+                .map_err(|error| {
+                    format!("Could not create chat attachment and search storage: {error}")
+                })?;
+            transaction
+                .pragma_update(None, "user_version", 8)
+                .map_err(|error| {
+                    format!("Could not record chat attachments and search schema version: {error}")
+                })?;
+            transaction.commit().map_err(|error| {
+                format!("Could not finish chat attachments and search migration: {error}")
+            })?;
+        }
         Ok(())
     }
 
@@ -367,6 +459,7 @@ impl HistoryStore {
         }
         if insert_conversation(&transaction, conversation)? {
             insert_messages(&transaction, conversation)?;
+            rebuild_conversation_search(&transaction, &conversation.id)?;
         }
         transaction
             .commit()
@@ -408,19 +501,21 @@ impl HistoryStore {
 
         transaction
             .execute(
-                "INSERT INTO conversations (id, title, created_at, updated_at, revision)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO conversations (id, title, created_at, updated_at, revision, pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     created_at = excluded.created_at,
                     updated_at = excluded.updated_at,
-                    revision = excluded.revision",
+                    revision = excluded.revision,
+                    pinned = excluded.pinned",
                 params![
                     conversation.id,
                     conversation.title,
                     as_i64(conversation.created_at),
                     as_i64(conversation.updated_at),
                     as_i64(conversation.revision),
+                    conversation.pinned,
                 ],
             )
             .map_err(|error| format!("Could not save conversation: {error}"))?;
@@ -431,6 +526,7 @@ impl HistoryStore {
             )
             .map_err(|error| format!("Could not replace conversation messages: {error}"))?;
         insert_messages(&transaction, conversation)?;
+        rebuild_conversation_search(&transaction, &conversation.id)?;
         transaction
             .commit()
             .map_err(|error| format!("Could not finish conversation save: {error}"))
@@ -442,7 +538,7 @@ impl HistoryStore {
             .prepare(
                 "SELECT id, title, created_at, updated_at, revision
                  FROM conversations
-                 ORDER BY updated_at DESC, created_at DESC, id ASC",
+                 ORDER BY pinned DESC, updated_at DESC, created_at DESC, id ASC",
             )
             .map_err(|error| format!("Could not prepare conversation list: {error}"))?;
         let rows = statement
@@ -464,7 +560,7 @@ impl HistoryStore {
         let row = self
             .connection
             .query_row(
-                "SELECT title, created_at, updated_at, revision
+                "SELECT title, created_at, updated_at, revision, pinned
                  FROM conversations WHERE id = ?1",
                 [id],
                 |row| {
@@ -473,12 +569,13 @@ impl HistoryStore {
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| format!("Could not load conversation: {error}"))?;
-        let Some((title, created_at, updated_at, revision)) = row else {
+        let Some((title, created_at, updated_at, revision, pinned)) = row else {
             return Ok(None);
         };
 
@@ -488,6 +585,7 @@ impl HistoryStore {
             created_at: as_u64(created_at)?,
             updated_at: as_u64(updated_at)?,
             revision: as_u64(revision)?,
+            pinned,
             messages: self.load_messages(id)?,
         }))
     }
@@ -503,8 +601,11 @@ impl HistoryStore {
         if title.is_empty() {
             return Err("Conversation title cannot be empty.".into());
         }
-        let changed = self
+        let transaction = self
             .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("Could not begin conversation rename: {error}"))?;
+        let changed = transaction
             .execute(
                 "UPDATE conversations
                  SET title = ?2, updated_at = MAX(updated_at, ?3),
@@ -516,15 +617,97 @@ impl HistoryStore {
         if changed == 0 {
             return Ok(None);
         }
-        let revision = self
-            .connection
+        rebuild_conversation_search(&transaction, id)?;
+        let revision = transaction
             .query_row(
                 "SELECT revision FROM conversations WHERE id = ?1",
                 [id],
                 |row| row.get::<_, i64>(0),
             )
             .map_err(|error| format!("Could not verify renamed conversation: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("Could not finish conversation rename: {error}"))?;
         Ok(Some(as_u64(revision)?))
+    }
+
+    pub(super) fn set_conversation_pinned(
+        &mut self,
+        id: &str,
+        pinned: bool,
+        revision: u64,
+    ) -> Result<Option<u64>, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("Could not begin conversation pin update: {error}"))?;
+        let changed = transaction
+            .execute(
+                "UPDATE conversations
+                 SET pinned = ?2, revision = MAX(revision, ?3) + 1
+                 WHERE id = ?1",
+                params![id, pinned, as_i64(revision)],
+            )
+            .map_err(|error| format!("Could not update conversation pin: {error}"))?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let revision = transaction
+            .query_row(
+                "SELECT revision FROM conversations WHERE id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| format!("Could not verify conversation pin: {error}"))?;
+        transaction
+            .commit()
+            .map_err(|error| format!("Could not finish conversation pin update: {error}"))?;
+        Ok(Some(as_u64(revision)?))
+    }
+
+    pub(super) fn search_conversations(
+        &self,
+        query: &str,
+    ) -> Result<Vec<ConversationSearchResult>, String> {
+        let terms = query
+            .split_whitespace()
+            .map(|term| {
+                term.chars()
+                    .filter(|character| character.is_alphanumeric())
+                    .collect::<String>()
+            })
+            .filter(|term| !term.is_empty())
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = terms.join(" AND ");
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT c.id, c.title,
+                        snippet(conversation_search, 2, '', '', '…', 18)
+                 FROM conversation_search
+                 JOIN conversations c ON c.id = conversation_search.conversation_id
+                 WHERE conversation_search MATCH ?1
+                 ORDER BY c.pinned DESC, c.updated_at DESC, c.created_at DESC
+                 LIMIT 50",
+            )
+            .map_err(|error| format!("Could not prepare conversation search: {error}"))?;
+        let rows = statement
+            .query_map([fts_query], |row| {
+                Ok(ConversationSearchResult {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    excerpt: row.get(2)?,
+                })
+            })
+            .map_err(|error| format!("Could not search conversations: {error}"))?;
+        rows.map(|row| {
+            row.map_err(|error| format!("Could not read conversation search result: {error}"))
+        })
+        .collect()
     }
 
     pub(super) fn delete_conversation(&mut self, id: &str) -> Result<bool, String> {
@@ -535,6 +718,12 @@ impl HistoryStore {
         let deleted = transaction
             .execute("DELETE FROM conversations WHERE id = ?1", [id])
             .map_err(|error| format!("Could not delete conversation: {error}"))?;
+        transaction
+            .execute(
+                "DELETE FROM conversation_search WHERE conversation_id = ?1",
+                [id],
+            )
+            .map_err(|error| format!("Could not remove conversation search entry: {error}"))?;
         transaction
             .execute(
                 "INSERT INTO conversation_tombstones (id, deleted_at)
@@ -590,6 +779,7 @@ impl HistoryStore {
                     selected_document_ids: Vec::new(),
                     deep_think: row.get(13)?,
                     thinking_received: row.get(14)?,
+                    attachments: Vec::new(),
                 })
             })
             .map_err(|error| format!("Could not load conversation messages: {error}"))?;
@@ -600,8 +790,32 @@ impl HistoryStore {
         for message in &mut messages {
             message.sources = self.load_message_sources(message.id)?;
             message.selected_document_ids = self.load_message_context_documents(message.id)?;
+            message.attachments = self.load_message_attachments(message.id)?;
         }
         Ok(messages)
+    }
+
+    fn load_message_attachments(&self, message_id: u64) -> Result<Vec<MessageAttachment>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT filename, mime_type, size_bytes, extracted_text, image_data
+                 FROM message_attachments WHERE message_id = ?1 ORDER BY position",
+            )
+            .map_err(|error| format!("Could not prepare chat attachments: {error}"))?;
+        let rows = statement
+            .query_map([as_i64(message_id)], |row| {
+                Ok(MessageAttachment {
+                    filename: row.get(0)?,
+                    mime_type: row.get(1)?,
+                    size_bytes: as_u64(row.get::<_, i64>(2)?).map_err(to_sql_error)?,
+                    extracted_text: row.get(3)?,
+                    image_data: row.get::<_, Option<Vec<u8>>>(4)?.map(Bytes::from),
+                })
+            })
+            .map_err(|error| format!("Could not load chat attachments: {error}"))?;
+        rows.map(|row| row.map_err(|error| format!("Could not read chat attachment: {error}")))
+            .collect()
     }
 
     fn load_message_context_documents(&self, message_id: u64) -> Result<Vec<String>, String> {
@@ -687,6 +901,33 @@ pub(super) async fn rename_async(
     .map_err(|error| format!("Chat history worker failed: {error}"))?
 }
 
+pub(super) async fn set_pinned_async(
+    conversation: Conversation,
+    pinned: bool,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = storage_path()?;
+        let mut store = HistoryStore::open(&path)?;
+        let id = conversation.id.clone();
+        let revision = conversation.revision;
+        store.create_conversation(&conversation)?;
+        store
+            .set_conversation_pinned(&id, pinned, revision)?
+            .ok_or_else(|| "Conversation no longer exists.".into())
+    })
+    .await
+    .map_err(|error| format!("Chat history worker failed: {error}"))?
+}
+
+pub(super) async fn search_async(query: String) -> Result<Vec<ConversationSearchResult>, String> {
+    tokio::task::spawn_blocking(move || {
+        let store = HistoryStore::open(&storage_path()?)?;
+        store.search_conversations(&query)
+    })
+    .await
+    .map_err(|error| format!("Chat history search worker failed: {error}"))?
+}
+
 pub(super) async fn delete_async(id: String, latest: Option<Conversation>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let path = storage_path()?;
@@ -735,8 +976,9 @@ pub(super) fn storage_path() -> Result<PathBuf, String> {
 pub(super) fn sort_recent_first(conversations: &mut [Conversation]) {
     conversations.sort_by(|left, right| {
         right
-            .updated_at
-            .cmp(&left.updated_at)
+            .pinned
+            .cmp(&left.pinned)
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
             .then_with(|| right.created_at.cmp(&left.created_at))
             .then_with(|| left.id.cmp(&right.id))
     });
@@ -756,8 +998,8 @@ fn insert_conversation(
 ) -> Result<bool, String> {
     let inserted = transaction
         .execute(
-            "INSERT INTO conversations (id, title, created_at, updated_at, revision)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO conversations (id, title, created_at, updated_at, revision, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO NOTHING",
             params![
                 conversation.id,
@@ -765,6 +1007,7 @@ fn insert_conversation(
                 as_i64(conversation.created_at),
                 as_i64(conversation.updated_at),
                 as_i64(conversation.revision),
+                conversation.pinned,
             ],
         )
         .map_err(|error| format!("Could not create conversation: {error}"))?;
@@ -835,7 +1078,56 @@ fn insert_messages(
                 )
                 .map_err(|error| format!("Could not save selected chat document: {error}"))?;
         }
+        for (attachment_position, attachment) in message.attachments.iter().enumerate() {
+            transaction
+                .execute(
+                    "INSERT INTO message_attachments (
+                        message_id, position, filename, mime_type, size_bytes,
+                        extracted_text, image_data
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        as_i64(message.id),
+                        attachment_position as i64,
+                        attachment.filename,
+                        attachment.mime_type,
+                        as_i64(attachment.size_bytes),
+                        attachment.extracted_text,
+                        attachment.image_data.as_deref(),
+                    ],
+                )
+                .map_err(|error| format!("Could not save chat attachment: {error}"))?;
+        }
     }
+    Ok(())
+}
+
+fn rebuild_conversation_search(
+    transaction: &Transaction<'_>,
+    conversation_id: &str,
+) -> Result<(), String> {
+    transaction
+        .execute(
+            "DELETE FROM conversation_search WHERE conversation_id = ?1",
+            [conversation_id],
+        )
+        .map_err(|error| format!("Could not update conversation search index: {error}"))?;
+    transaction
+        .execute(
+            "INSERT INTO conversation_search (conversation_id, title, content)
+             SELECT c.id, c.title,
+                    COALESCE((
+                        SELECT group_concat(m.content, ' ')
+                        FROM messages m WHERE m.conversation_id = c.id
+                    ), '') || ' ' || COALESCE((
+                        SELECT group_concat(a.extracted_text, ' ')
+                        FROM messages m
+                        JOIN message_attachments a ON a.message_id = m.id
+                        WHERE m.conversation_id = c.id AND a.extracted_text IS NOT NULL
+                    ), '')
+             FROM conversations c WHERE c.id = ?1",
+            [conversation_id],
+        )
+        .map_err(|error| format!("Could not rebuild conversation search index: {error}"))?;
     Ok(())
 }
 
@@ -906,7 +1198,8 @@ fn to_sql_error(error: String) -> rusqlite::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        Conversation, HistoryStore, MessageSource, ResponseStatus, Role, StoredMessage, now_millis,
+        Conversation, HistoryStore, MessageAttachment, MessageSource, ResponseStatus, Role,
+        StoredMessage, now_millis,
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -950,6 +1243,7 @@ mod tests {
             created_at: 1,
             updated_at,
             revision: 1,
+            pinned: false,
             messages: vec![
                 StoredMessage {
                     id: first_message_id,
@@ -969,6 +1263,7 @@ mod tests {
                     selected_document_ids: Vec::new(),
                     deep_think: false,
                     thinking_received: false,
+                    attachments: Vec::new(),
                 },
                 StoredMessage {
                     id: first_message_id + 1,
@@ -992,6 +1287,7 @@ mod tests {
                     selected_document_ids: vec!["doc-1".into()],
                     deep_think: false,
                     thinking_received: false,
+                    attachments: Vec::new(),
                 },
             ],
         }
@@ -1005,7 +1301,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let table_count: i64 = store
             .connection
@@ -1049,6 +1345,44 @@ mod tests {
     }
 
     #[test]
+    fn schema_migrates_version_seven_with_conversations_and_builds_search_index() {
+        let database = TestDatabase::new();
+        let expected = conversation("saved-before-chat-search", 9);
+        {
+            let mut store = database.open();
+            store.create_conversation(&expected).unwrap();
+            store
+                .connection
+                .execute_batch(
+                    "DROP TABLE conversation_search;
+                     DROP TABLE message_attachments;
+                     DROP INDEX conversations_pinned_updated_at;
+                     ALTER TABLE conversations DROP COLUMN pinned;
+                     PRAGMA user_version = 7;",
+                )
+                .unwrap();
+        }
+
+        let store = database.open();
+        let version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        assert_eq!(
+            store.load_conversation(&expected.id).unwrap(),
+            Some(expected.clone())
+        );
+        assert!(
+            store
+                .search_conversations("response")
+                .unwrap()
+                .iter()
+                .any(|result| result.id == expected.id)
+        );
+    }
+
+    #[test]
     fn schema_migrates_version_five_without_deep_think_and_preserves_messages() {
         let database = TestDatabase::new();
         let expected = conversation("saved-before-deep-think", 12);
@@ -1085,7 +1419,7 @@ mod tests {
                 .connection
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
             let deep_think_columns: i64 = store
                 .connection
                 .query_row(
@@ -1199,7 +1533,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let tombstones_exist: i64 = store
             .connection
             .query_row(
@@ -1274,7 +1608,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(
             store.load_conversation("saved-before-documents").unwrap(),
             Some(expected)
@@ -1319,7 +1653,7 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(
             store
                 .load_conversation("saved-before-context-snapshots")
@@ -1599,6 +1933,7 @@ mod tests {
             selected_document_ids: Vec::new(),
             deep_think: false,
             thinking_received: false,
+            attachments: Vec::new(),
         });
         updated.revision = revision + 1;
         updated.updated_at = 6;
@@ -1610,5 +1945,113 @@ mod tests {
             reopened.messages[0].content,
             "A very long first message that must never become the title"
         );
+    }
+
+    #[test]
+    fn conversation_search_covers_titles_messages_and_attached_text() {
+        let database = TestDatabase::new();
+        let mut store = database.open();
+        let mut entry = conversation("indexed-chat", 12);
+        entry.title = "Project Aurora".into();
+        entry.messages[0].content = "We chose a cobalt database.".into();
+        entry.messages[0].attachments.push(MessageAttachment {
+            filename: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 24,
+            extracted_text: Some("The secret phrase is zephyr.".into()),
+            image_data: None,
+        });
+        store.create_conversation(&entry).unwrap();
+
+        assert_eq!(
+            store.search_conversations("aurora").unwrap()[0].id,
+            "indexed-chat"
+        );
+        assert_eq!(
+            store.search_conversations("cobalt").unwrap()[0].id,
+            "indexed-chat"
+        );
+        assert_eq!(
+            store.search_conversations("zephyr").unwrap()[0].id,
+            "indexed-chat"
+        );
+        assert!(store.search_conversations("***").unwrap().is_empty());
+        assert!(store.search_conversations("\" OR title:*").is_ok());
+
+        store
+            .rename_conversation("indexed-chat", "Project Borealis", 13, entry.revision)
+            .unwrap();
+        assert!(
+            store
+                .search_conversations("borealis")
+                .unwrap()
+                .iter()
+                .any(|result| result.id == "indexed-chat")
+        );
+    }
+
+    #[test]
+    fn pin_state_persists_and_pinned_chats_sort_before_recent_chats() {
+        let database = TestDatabase::new();
+        let mut store = database.open();
+        let older = conversation("older", 10);
+        let newer = conversation("newer", 20);
+        store.create_conversation(&older).unwrap();
+        store.create_conversation(&newer).unwrap();
+
+        let revision = store
+            .set_conversation_pinned(&older.id, true, older.revision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .list_conversations()
+                .unwrap()
+                .iter()
+                .map(|chat| chat.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["older", "newer"]
+        );
+        assert!(store.load_conversation(&older.id).unwrap().unwrap().pinned);
+
+        store
+            .set_conversation_pinned(&older.id, false, revision)
+            .unwrap();
+        assert_eq!(store.list_conversations().unwrap()[0].id, "newer");
+    }
+
+    #[test]
+    fn attachments_survive_message_replacement_and_conversation_delete_removes_search_hits() {
+        let database = TestDatabase::new();
+        let mut store = database.open();
+        let mut entry = conversation("attachment-chat", 14);
+        entry.messages[0].attachments.push(MessageAttachment {
+            filename: "photo.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: 4,
+            extracted_text: None,
+            image_data: Some(super::Bytes::from_static(&[1, 2, 3, 4])),
+        });
+        store.create_conversation(&entry).unwrap();
+        let mut loaded = store.load_conversation(&entry.id).unwrap().unwrap();
+        assert_eq!(
+            loaded.messages[0].attachments,
+            entry.messages[0].attachments
+        );
+
+        loaded.revision += 1;
+        store.save_conversation(&loaded).unwrap();
+        assert_eq!(
+            database
+                .open()
+                .load_conversation(&entry.id)
+                .unwrap()
+                .unwrap()
+                .messages[0]
+                .attachments,
+            entry.messages[0].attachments
+        );
+        store.delete_conversation(&entry.id).unwrap();
+        assert!(store.search_conversations("response").unwrap().is_empty());
     }
 }

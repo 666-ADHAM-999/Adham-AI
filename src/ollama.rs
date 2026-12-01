@@ -1,3 +1,4 @@
+use base64::Engine;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,8 @@ pub(super) enum ChatEvent {
 pub(super) struct ChatMessage {
     pub(super) role: String,
     pub(super) content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) images: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +249,22 @@ impl OllamaClient {
     }
 
     pub(super) async fn model_supports_thinking(self, model: String) -> Result<bool, OllamaError> {
+        Ok(self
+            .model_capabilities(model)
+            .await?
+            .iter()
+            .any(|capability| capability == "thinking"))
+    }
+
+    pub(super) async fn model_supports_vision(self, model: String) -> Result<bool, OllamaError> {
+        Ok(self
+            .model_capabilities(model)
+            .await?
+            .iter()
+            .any(|capability| capability == "vision"))
+    }
+
+    async fn model_capabilities(self, model: String) -> Result<Vec<String>, OllamaError> {
         let response = self
             .http
             .post(format!("{BASE_URL}/api/show"))
@@ -260,7 +279,7 @@ impl OllamaClient {
                 request_error(&error)
             })?;
         let bytes = read_success_body(response, "/api/show").await?;
-        parse_model_thinking_capability(&bytes)
+        parse_model_capabilities(&bytes)
     }
 
     pub(super) fn chat_stream(
@@ -607,15 +626,16 @@ fn parse_stream_chunk(bytes: &[u8]) -> Result<Option<ParsedStreamChunk>, OllamaE
     }))
 }
 
-fn parse_model_thinking_capability(bytes: &[u8]) -> Result<bool, OllamaError> {
+fn parse_model_capabilities(bytes: &[u8]) -> Result<Vec<String>, OllamaError> {
     let response: ShowResponse = serde_json::from_slice(bytes).map_err(|error| {
         eprintln!("Ollama /api/show returned malformed JSON: {error}");
         OllamaError::InvalidResponse
     })?;
-    Ok(response
-        .capabilities
-        .iter()
-        .any(|capability| capability == "thinking"))
+    Ok(response.capabilities)
+}
+
+pub(super) fn encode_image_payload(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn parse_http_error(status: StatusCode, bytes: &[u8], endpoint: &str) -> OllamaError {
@@ -666,8 +686,8 @@ fn is_model_not_found(message: &str) -> bool {
 mod tests {
     use super::{
         ChatMessage, ChatRequest, ModelRequest, OllamaError, PullEvent, PullProgress, PullRequest,
-        parse_http_error, parse_model_thinking_capability, parse_models, parse_pull_event,
-        parse_stream_chunk, valid_model_name,
+        encode_image_payload, parse_http_error, parse_model_capabilities, parse_models,
+        parse_pull_event, parse_stream_chunk, valid_model_name,
     };
     use reqwest::StatusCode;
 
@@ -804,17 +824,19 @@ mod tests {
     #[test]
     fn detects_thinking_only_from_reported_model_capabilities() {
         assert!(
-            parse_model_thinking_capability(
-                br#"{"capabilities":["completion","tools","thinking"]}"#
+            parse_model_capabilities(
+                br#"{"capabilities":["completion","tools","thinking","vision"]}"#
             )
             .unwrap()
+            .contains(&"thinking".into())
         );
         assert!(
-            !parse_model_thinking_capability(br#"{"capabilities":["completion","tools"]}"#)
+            !parse_model_capabilities(br#"{"capabilities":["completion","tools"]}"#)
                 .unwrap()
+                .contains(&"vision".into())
         );
         assert_eq!(
-            parse_model_thinking_capability(b"not json"),
+            parse_model_capabilities(b"not json"),
             Err(OllamaError::InvalidResponse)
         );
     }
@@ -881,6 +903,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".into(),
             content: "Hello".into(),
+            images: Vec::new(),
         }];
         let body = serde_json::to_value(ChatRequest {
             model: "qwen3:4b",
@@ -902,6 +925,7 @@ mod tests {
         let messages = vec![ChatMessage {
             role: "user".into(),
             content: "Think carefully".into(),
+            images: Vec::new(),
         }];
         let body = serde_json::to_value(ChatRequest {
             model: "qwen3:4b",
@@ -912,5 +936,24 @@ mod tests {
         .unwrap();
         assert_eq!(body["model"], "qwen3:4b");
         assert_eq!(body["think"], true);
+        assert!(body["messages"][0].get("images").is_none());
+    }
+
+    #[test]
+    fn image_payloads_are_base64_and_serialized_using_ollama_chat_shape() {
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: "Describe this".into(),
+            images: vec![encode_image_payload(b"test image")],
+        }];
+        let body = serde_json::to_value(ChatRequest {
+            model: "vision-model:latest",
+            messages: &messages,
+            stream: true,
+            think: None,
+        })
+        .unwrap();
+        assert_eq!(body["messages"][0]["images"][0], "dGVzdCBpbWFnZQ==");
+        assert_eq!(encode_image_payload(b"test image"), "dGVzdCBpbWFnZQ==");
     }
 }

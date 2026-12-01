@@ -3,7 +3,7 @@ use iced::{Alignment, Background, Color, Element, Length};
 use std::time::Duration;
 
 use crate::app::{Message, Page};
-use crate::history::Conversation;
+use crate::history::{Conversation, ConversationSearchResult};
 use crate::icons::{self, Icon};
 use crate::theme::Colors;
 
@@ -42,6 +42,10 @@ pub(super) fn sidebar<'a>(
     conversation_title_draft: &'a str,
     saving_conversation_id: Option<&str>,
     rename_enabled: bool,
+    search_query: &'a str,
+    search_results: &'a [ConversationSearchResult],
+    search_loading: bool,
+    pinning_conversation_id: Option<&str>,
     history_error: Option<&'a str>,
     colors: Colors,
 ) -> Element<'a, Message> {
@@ -58,6 +62,7 @@ pub(super) fn sidebar<'a>(
                 let selected = selected_conversation_id == Some(conversation.id.as_str());
                 let editing = editing_conversation_id == Some(conversation.id.as_str());
                 let saving = saving_conversation_id == Some(conversation.id.as_str());
+                let pinning = pinning_conversation_id == Some(conversation.id.as_str());
                 let title: Element<'a, Message> = if editing {
                     text_input("Conversation title", conversation_title_draft)
                         .on_input(Message::RenameTitleEdited)
@@ -122,6 +127,19 @@ pub(super) fn sidebar<'a>(
                 } else {
                     row![
                         compact_icon_button(
+                            Icon::Pin,
+                            if conversation.pinned {
+                                "Unpin conversation"
+                            } else {
+                                "Pin conversation"
+                            },
+                            (rename_enabled && !pinning).then(|| {
+                                Message::ToggleConversationPinned(conversation.id.clone())
+                            }),
+                            conversation.pinned,
+                            colors,
+                        ),
+                        compact_icon_button(
                             Icon::Edit,
                             "Rename conversation",
                             rename_enabled
@@ -142,6 +160,56 @@ pub(super) fn sidebar<'a>(
                 };
                 items.push(row![title, actions].spacing(2).align_y(Alignment::Center))
             });
+    let search_list: Element<'a, Message> = if search_loading {
+        text("Searching conversations…")
+            .size(12)
+            .color(colors.muted)
+            .into()
+    } else if search_results.is_empty() {
+        text("No matching conversations.")
+            .size(12)
+            .color(colors.muted)
+            .into()
+    } else {
+        column(search_results.iter().map(|result| -> Element<'a, Message> {
+            button(
+                column![
+                    text(truncate_sidebar_title(&result.title))
+                        .size(12)
+                        .color(colors.foreground),
+                    text(if result.excerpt.is_empty() {
+                        "Title match".to_owned()
+                    } else {
+                        result.excerpt.clone()
+                    })
+                    .size(10)
+                    .color(colors.muted)
+                ]
+                .spacing(4),
+            )
+            .width(Length::Fill)
+            .padding(8)
+            .on_press(Message::OpenConversation(result.id.clone()))
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(
+                    if matches!(status, button::Status::Hovered) {
+                        colors.hover_surface
+                    } else {
+                        colors.surface
+                    },
+                )),
+                border: iced::Border {
+                    color: colors.border,
+                    width: 1.0,
+                    radius: 7.0.into(),
+                },
+                ..button::Style::default()
+            })
+            .into()
+        }))
+        .spacing(4)
+        .into()
+    };
 
     let confirmation = pending_delete_conversation
         .and_then(|id| {
@@ -276,7 +344,16 @@ pub(super) fn sidebar<'a>(
                 )
             ]
             .align_y(Alignment::Center),
-            scrollable(conversation_list).height(Length::Fill),
+            text_input("Search conversations", search_query)
+                .on_input(Message::ConversationSearchEdited)
+                .padding([8, 9])
+                .size(12),
+            scrollable(if search_query.trim().is_empty() {
+                conversation_list.into()
+            } else {
+                search_list
+            })
+            .height(Length::Fill),
             if let Some(confirmation) = confirmation {
                 confirmation
             } else {
