@@ -378,10 +378,9 @@ pub(super) fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::PullModel => return start_model_pull(app),
-        Message::ModelPullProgress {
-            request_id,
-            result,
-        } => return receive_model_pull_progress(app, request_id, result),
+        Message::ModelPullProgress { request_id, result } => {
+            return receive_model_pull_progress(app, request_id, result);
+        }
         Message::CancelModelPull => cancel_model_pull(app),
         Message::RequestDeleteModel(model) => request_model_deletion(app, model),
         Message::ConfirmDeleteModel => return confirm_model_deletion(app),
@@ -933,10 +932,13 @@ fn finish_document_removal(app: &mut App, id: String, result: Result<(), String>
 }
 
 fn refresh_models(app: &mut App) -> Task<Message> {
-    if app.model_status == ModelStatus::Loading || app.active_chat.is_some() {
+    if app.model_status == ModelStatus::Loading {
         return Task::none();
     }
+    reload_models(app)
+}
 
+fn reload_models(app: &mut App) -> Task<Message> {
     app.model_request_id = app.model_request_id.wrapping_add(1);
     app.model_status = ModelStatus::Loading;
     app.model_error = None;
@@ -944,7 +946,8 @@ fn refresh_models(app: &mut App) -> Task<Message> {
 }
 
 fn start_model_pull(app: &mut App) -> Task<Message> {
-    if app.model_pull_active || app.deleting_model.is_some() {
+    if app.model_pull_active || app.deleting_model.is_some() || app.pending_model_deletion.is_some()
+    {
         return Task::none();
     }
     let model = app.model_pull_name.trim().to_owned();
@@ -1005,8 +1008,9 @@ fn receive_model_pull_progress(
             app.model_pull_abort = None;
             app.model_pull_progress = None;
             app.model_manager_error = None;
-            app.model_manager_notice = Some("Model pull completed. Refreshing installed models…".into());
-            refresh_models(app)
+            app.model_manager_notice =
+                Some("Model pull completed. Refreshing installed models…".into());
+            reload_models(app)
         }
         Err(error) => {
             app.model_pull_active = false;
@@ -1014,7 +1018,7 @@ fn receive_model_pull_progress(
             app.model_pull_progress = None;
             app.model_manager_error = Some(error.user_message().into());
             app.model_manager_notice = None;
-            refresh_models(app)
+            reload_models(app)
         }
     }
 }
@@ -1022,6 +1026,7 @@ fn receive_model_pull_progress(
 fn request_model_deletion(app: &mut App, model: String) {
     if app.model_pull_active
         || app.deleting_model.is_some()
+        || app.pending_model_deletion.is_some()
         || !app.models.iter().any(|available| available == &model)
         || app
             .active_chat
@@ -1049,8 +1054,10 @@ fn confirm_model_deletion(app: &mut App) -> Task<Message> {
             .is_some_and(|active| active.model == model)
     {
         app.pending_model_deletion = None;
-        app.model_manager_error =
-            Some("The model is no longer available to delete, or is being used by the active chat.".into());
+        app.model_manager_error = Some(
+            "The model is no longer available to delete, or is being used by the active chat."
+                .into(),
+        );
         return Task::none();
     }
 
@@ -1059,13 +1066,14 @@ fn confirm_model_deletion(app: &mut App) -> Task<Message> {
     app.model_manager_error = None;
     app.model_manager_notice = None;
     let request_id = app.model_delete_request_id;
-    Task::perform(app.ollama.clone().delete_model(model.clone()), move |result| {
-        Message::ModelDeleted {
+    Task::perform(
+        app.ollama.clone().delete_model(model.clone()),
+        move |result| Message::ModelDeleted {
             request_id,
             model,
             result,
-        }
-    })
+        },
+    )
 }
 
 fn receive_model_deletion(
@@ -1088,9 +1096,10 @@ fn receive_model_deletion(
                 app.selected_model = None;
                 invalidate_deep_think_capability(app);
             }
-            app.model_manager_notice = Some(format!("Deleted {model}. Refreshing installed models…"));
+            app.model_manager_notice =
+                Some(format!("Deleted {model}. Refreshing installed models…"));
             app.model_manager_error = None;
-            refresh_models(app)
+            reload_models(app)
         }
         Err(error) => {
             app.model_manager_error = Some(error.user_message().into());
@@ -2691,13 +2700,37 @@ mod tests {
             },
         );
         drop(task);
-        assert_eq!(app.model_pull_progress.as_ref().unwrap().completed, Some(50));
+        assert_eq!(
+            app.model_pull_progress.as_ref().unwrap().completed,
+            Some(50)
+        );
 
         let task = update(&mut app, Message::CancelModelPull);
         drop(task);
         assert!(!app.model_pull_active);
-        assert!(app.model_manager_notice.as_deref().unwrap().contains("may continue"));
+        assert!(
+            app.model_manager_notice
+                .as_deref()
+                .unwrap()
+                .contains("may continue")
+        );
         assert!(app.model_pull_progress.is_none());
+    }
+
+    #[test]
+    fn invalid_model_pull_name_does_not_start_a_request() {
+        let mut app = ready_app();
+        app.model_pull_name = "../unsafe".into();
+
+        let task = update(&mut app, Message::PullModel);
+        drop(task);
+
+        assert!(!app.model_pull_active);
+        assert_eq!(app.model_pull_request_id, 0);
+        assert_eq!(
+            app.model_manager_error.as_deref(),
+            Some(OllamaError::InvalidModelName.user_message())
+        );
     }
 
     #[test]
@@ -2731,10 +2764,7 @@ mod tests {
         let conversation_id = app.selected_conversation_id.clone();
         let message_count = app.messages.len();
 
-        let task = update(
-            &mut app,
-            Message::RequestDeleteModel("qwen3:4b".into()),
-        );
+        let task = update(&mut app, Message::RequestDeleteModel("qwen3:4b".into()));
         drop(task);
         assert_eq!(app.pending_model_deletion.as_deref(), Some("qwen3:4b"));
         assert!(app.models.iter().any(|model| model == "qwen3:4b"));
@@ -2757,6 +2787,33 @@ mod tests {
         assert!(app.selected_model.is_none());
         assert_eq!(app.selected_conversation_id, conversation_id);
         assert_eq!(app.messages.len(), message_count);
+    }
+
+    #[test]
+    fn failed_model_deletion_preserves_model_and_reports_error() {
+        let mut app = ready_app();
+        let task = update(&mut app, Message::RequestDeleteModel("llama3:8b".into()));
+        drop(task);
+        let task = update(&mut app, Message::ConfirmDeleteModel);
+        drop(task);
+        let request_id = app.model_delete_request_id;
+
+        let task = update(
+            &mut app,
+            Message::ModelDeleted {
+                request_id,
+                model: "llama3:8b".into(),
+                result: Err(OllamaError::Unavailable),
+            },
+        );
+        drop(task);
+
+        assert!(app.models.iter().any(|model| model == "llama3:8b"));
+        assert!(app.deleting_model.is_none());
+        assert_eq!(
+            app.model_manager_error.as_deref(),
+            Some(OllamaError::Unavailable.user_message())
+        );
     }
 
     #[test]

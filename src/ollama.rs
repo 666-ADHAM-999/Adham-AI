@@ -33,9 +33,7 @@ impl OllamaError {
                 "The connection to Ollama failed. Partial text was kept; you can retry."
             }
             Self::HttpFailure(_) => "Ollama could not complete that request. Please try again.",
-            Self::InvalidModelName => {
-                "Enter a valid Ollama model name, such as llama3.2:latest."
-            }
+            Self::InvalidModelName => "Enter a valid Ollama model name, such as llama3.2:latest.",
             Self::ModelNotFound => {
                 "The selected model is unavailable. Refresh the model list and choose an installed model."
             }
@@ -556,6 +554,13 @@ fn parse_pull_event(bytes: &[u8]) -> Result<PullEvent, OllamaError> {
     if response.completed.is_some() != response.total.is_some() {
         return Err(OllamaError::InvalidResponse);
     }
+    if response
+        .completed
+        .zip(response.total)
+        .is_some_and(|(completed, total)| completed > total)
+    {
+        return Err(OllamaError::InvalidResponse);
+    }
     Ok(PullEvent::Progress(PullProgress {
         status,
         completed: response.completed,
@@ -660,8 +665,9 @@ fn is_model_not_found(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatMessage, ChatRequest, OllamaError, parse_http_error, parse_model_thinking_capability,
-        parse_models, parse_stream_chunk,
+        ChatMessage, ChatRequest, ModelRequest, OllamaError, PullEvent, PullProgress, PullRequest,
+        parse_http_error, parse_model_thinking_capability, parse_models, parse_pull_event,
+        parse_stream_chunk, valid_model_name,
     };
     use reqwest::StatusCode;
 
@@ -675,10 +681,7 @@ mod tests {
 
     #[test]
     fn accepts_empty_and_rejects_malformed_model_lists() {
-        assert_eq!(
-            parse_models(br#"{"models":[]}"#),
-            Ok(Vec::new())
-        );
+        assert_eq!(parse_models(br#"{"models":[]}"#), Ok(Vec::new()));
         assert_eq!(parse_models(b"not json"), Err(OllamaError::InvalidResponse));
     }
 
@@ -726,6 +729,10 @@ mod tests {
             parse_pull_event(br#"{"completed":1,"total":2}"#),
             Err(OllamaError::InvalidResponse)
         );
+        assert_eq!(
+            parse_pull_event(br#"{"status":"downloading","completed":3,"total":2}"#),
+            Err(OllamaError::InvalidResponse)
+        );
     }
 
     #[test]
@@ -738,6 +745,23 @@ mod tests {
         assert!(!valid_model_name("model:"));
         assert!(!valid_model_name("model:latest:other"));
         assert!(!valid_model_name("namespace//model"));
+    }
+
+    #[test]
+    fn model_management_requests_match_ollama_api_shapes() {
+        let pull = serde_json::to_value(PullRequest {
+            name: "llama3.2:latest",
+            stream: true,
+        })
+        .unwrap();
+        assert_eq!(pull["name"], "llama3.2:latest");
+        assert_eq!(pull["stream"], true);
+
+        let delete = serde_json::to_value(ModelRequest {
+            name: "llama3.2:latest",
+        })
+        .unwrap();
+        assert_eq!(delete["name"], "llama3.2:latest");
     }
 
     #[test]

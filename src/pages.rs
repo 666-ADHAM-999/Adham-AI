@@ -16,6 +16,17 @@ use crate::media::{BackendStatus, MediaImage};
 use crate::ollama::{OllamaError, PullProgress};
 use crate::theme::{Colors, ThemeMode};
 
+#[derive(Clone, Copy)]
+pub(super) struct ModelManagerView<'a> {
+    pub(super) pull_name: &'a str,
+    pub(super) pull_active: bool,
+    pub(super) pull_progress: Option<&'a PullProgress>,
+    pub(super) error: Option<&'a str>,
+    pub(super) notice: Option<&'a str>,
+    pub(super) pending_deletion: Option<&'a str>,
+    pub(super) deleting: Option<&'a str>,
+}
+
 const CHAT_SCROLL_ID: &str = "chat-messages";
 
 fn documents_page<'a>(
@@ -378,13 +389,7 @@ pub(super) fn view<'a>(
     model_status: ModelStatus,
     model_error: Option<&OllamaError>,
     chat_loading: bool,
-    model_pull_name: &'a str,
-    model_pull_active: bool,
-    model_pull_progress: Option<&'a PullProgress>,
-    model_manager_error: Option<&'a str>,
-    model_manager_notice: Option<&'a str>,
-    pending_model_deletion: Option<&'a str>,
-    deleting_model: Option<&'a str>,
+    model_manager: ModelManagerView<'a>,
     deep_think_supported: bool,
     deep_think_enabled: bool,
     composer_tools_open: bool,
@@ -494,13 +499,7 @@ pub(super) fn view<'a>(
             model_status,
             model_error,
             chat_loading,
-            model_pull_name,
-            model_pull_active,
-            model_pull_progress,
-            model_manager_error,
-            model_manager_notice,
-            pending_model_deletion,
-            deleting_model,
+            model_manager,
             latest_release,
             update_checking,
             last_successful_update_check,
@@ -1215,13 +1214,7 @@ fn settings_page<'a>(
     model_status: ModelStatus,
     model_error: Option<&OllamaError>,
     chat_loading: bool,
-    model_pull_name: &'a str,
-    model_pull_active: bool,
-    model_pull_progress: Option<&'a PullProgress>,
-    model_manager_error: Option<&'a str>,
-    model_manager_notice: Option<&'a str>,
-    pending_model_deletion: Option<&'a str>,
-    deleting_model: Option<&'a str>,
+    model_manager: ModelManagerView<'a>,
     latest_release: Option<&'a crate::software_update::Release>,
     update_checking: bool,
     last_successful_update_check: Option<std::time::SystemTime>,
@@ -1234,6 +1227,15 @@ fn settings_page<'a>(
     update_installation_succeeded: bool,
     colors: Colors,
 ) -> Element<'a, Message> {
+    let ModelManagerView {
+        pull_name: model_pull_name,
+        pull_active: model_pull_active,
+        pull_progress: model_pull_progress,
+        error: model_manager_error,
+        notice: model_manager_notice,
+        pending_deletion: pending_model_deletion,
+        deleting: deleting_model,
+    } = model_manager;
     let theme_card = |mode: ThemeMode, title: &'static str, detail: &'static str| {
         let selected = theme_mode == mode;
         let selected_colors = mode.colors();
@@ -1299,7 +1301,8 @@ fn settings_page<'a>(
         ModelStatus::Unavailable => model_error.unwrap_or(&OllamaError::NoModels).user_message(),
     };
     let refresh_enabled = model_status != ModelStatus::Loading && !chat_loading;
-    let manager_busy = model_pull_active || deleting_model.is_some();
+    let manager_busy =
+        model_pull_active || deleting_model.is_some() || pending_model_deletion.is_some();
     let pull_progress_text = model_pull_progress.map_or_else(
         || "Waiting for Ollama download progress…".to_owned(),
         |progress| match (progress.completed, progress.total) {
@@ -1308,7 +1311,11 @@ fn settings_page<'a>(
                 progress.status,
                 format_size(completed),
                 format_size(total),
-                completed.saturating_mul(100).checked_div(total).unwrap_or(0).min(100)
+                completed
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100)
             ),
             _ => progress.status.clone(),
         },
@@ -1331,87 +1338,80 @@ fn settings_page<'a>(
             .color(colors.muted)
             .into()
     } else {
-        scrollable(
-            models
-                .iter()
-                .fold(column![].spacing(5), |items, model| {
-                    let selected = selected_model == Some(model);
-                    let deleting = deleting_model == Some(model.as_str());
-                    let delete_enabled = !manager_busy
-                        && !(chat_loading && selected)
-                        && pending_model_deletion != Some(model.as_str());
-                    items.push(
-                        row![
-                            button(
-                                column![
-                                    text(model.as_str())
-                                        .size(12)
-                                        .color(colors.foreground),
-                                    text(if selected { "Active chat model" } else { "" })
-                                        .size(10)
-                                        .color(colors.selected_icon)
-                                ]
-                                .spacing(2)
-                            )
-                            .width(Length::Fill)
-                            .padding(8)
-                            .on_press_maybe(
-                                (!chat_loading && !deleting)
-                                    .then(|| Message::SelectModel(model.clone()))
-                            ),
-                            components::icon_button(
-                                Icon::Trash,
-                                "Delete model",
-                                (delete_enabled && !deleting)
-                                    .then(|| Message::RequestDeleteModel(model.clone())),
-                                false,
-                                colors,
-                            )
+        scrollable(models.iter().fold(column![].spacing(5), |items, model| {
+            let selected = selected_model == Some(model);
+            let deleting = deleting_model == Some(model.as_str());
+            let delete_enabled = !manager_busy
+                && !(chat_loading && selected)
+                && pending_model_deletion != Some(model.as_str());
+            items.push(
+                row![
+                    button(
+                        column![
+                            text(model.as_str()).size(12).color(colors.foreground),
+                            text(if selected { "Active chat model" } else { "" })
+                                .size(10)
+                                .color(colors.selected_icon)
                         ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
+                        .spacing(2)
                     )
-                }),
-        )
+                    .width(Length::Fill)
+                    .padding(8)
+                    .on_press_maybe(
+                        (!chat_loading && !deleting).then(|| Message::SelectModel(model.clone()))
+                    ),
+                    components::icon_button(
+                        Icon::Trash,
+                        "Delete model",
+                        (delete_enabled && !deleting)
+                            .then(|| Message::RequestDeleteModel(model.clone())),
+                        false,
+                        colors,
+                    )
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+        }))
         .height(Length::Fixed(160.0))
         .into()
     };
-    let delete_confirmation: Element<'a, Message> =
-        if let Some(model) = pending_model_deletion {
-            components::card(
-                column![
-                    text(format!(
-                        "Delete {model}? This removes the model from the local Ollama installation."
-                    ))
-                    .size(12)
-                    .color(colors.foreground),
-                    row![
-                        button(if deleting_model == Some(model) {
-                            "Deleting…"
-                        } else {
-                            "Confirm Delete"
-                        })
-                        .padding([7, 11])
-                        .on_press_maybe(
-                            deleting_model.is_none().then_some(Message::ConfirmDeleteModel)
-                        ),
-                        button("Cancel")
-                            .padding([7, 11])
-                            .on_press_maybe(
-                                deleting_model.is_none().then_some(Message::CancelDeleteModel)
-                            )
-                    ]
-                    .spacing(8)
+    let delete_confirmation: Element<'a, Message> = if let Some(model) = pending_model_deletion {
+        components::card(
+            column![
+                text(format!(
+                    "Delete {model}? This removes the model from the local Ollama installation."
+                ))
+                .size(12)
+                .color(colors.foreground),
+                row![
+                    button(if deleting_model == Some(model) {
+                        "Deleting…"
+                    } else {
+                        "Confirm Delete"
+                    })
+                    .padding([7, 11])
+                    .on_press_maybe(
+                        deleting_model
+                            .is_none()
+                            .then_some(Message::ConfirmDeleteModel)
+                    ),
+                    button("Cancel").padding([7, 11]).on_press_maybe(
+                        deleting_model
+                            .is_none()
+                            .then_some(Message::CancelDeleteModel)
+                    )
                 ]
-                .spacing(8),
-                colors.hover_surface,
-                colors.accent,
-                10,
-            )
-            .into()
-        } else {
-            iced::widget::Space::new().into()
-        };
+                .spacing(8)
+            ]
+            .spacing(8),
+            colors.hover_surface,
+            colors.accent,
+            10,
+        )
+    } else {
+        iced::widget::Space::new().into()
+    };
     let model_manager = components::card(
         column![
             row![
@@ -1474,7 +1474,7 @@ fn settings_page<'a>(
                 .spacing(8)
                 .align_y(Alignment::Center)
             } else {
-                row![].into()
+                row![]
             },
             if let Some(error) = model_manager_error {
                 text(error).size(11).color(colors.accent)
