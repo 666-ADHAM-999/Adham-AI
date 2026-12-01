@@ -1,0 +1,15 @@
+{
+  "revision": 1,
+  "brief": {
+    "question": "How can the existing project be improved and which existing bugs can be confirmed and fixed without changing its purpose or technology?",
+    "targets": [
+      "/mnt/UB/Adham-AI/iced-prototype"
+    ],
+    "constraints": []
+  },
+  "plan": [],
+  "hypotheses": [],
+  "findings": [],
+  "handoff": null,
+  "updated": "2026-11-16T21:44:43Z"
+}

@@ -11,11 +11,13 @@ pub(super) enum OllamaError {
     RequestTimeout,
     TransportFailure,
     HttpFailure(u16),
+    InvalidModelName,
     ModelNotFound,
     NoModels,
     InvalidResponse,
     EmptyResponse,
     StreamInterrupted,
+    PullInterrupted,
 }
 
 impl OllamaError {
@@ -31,6 +33,9 @@ impl OllamaError {
                 "The connection to Ollama failed. Partial text was kept; you can retry."
             }
             Self::HttpFailure(_) => "Ollama could not complete that request. Please try again.",
+            Self::InvalidModelName => {
+                "Enter a valid Ollama model name, such as llama3.2:latest."
+            }
             Self::ModelNotFound => {
                 "The selected model is unavailable. Refresh the model list and choose an installed model."
             }
@@ -41,6 +46,9 @@ impl OllamaError {
             }
             Self::StreamInterrupted => {
                 "The Ollama connection ended before generation completed. Partial text was kept; you can retry."
+            }
+            Self::PullInterrupted => {
+                "The Ollama pull stream ended before the model download completed. Refresh the model list and try again."
             }
         }
     }
@@ -58,6 +66,19 @@ pub(super) enum ChatEvent {
 pub(super) struct ChatMessage {
     pub(super) role: String,
     pub(super) content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PullProgress {
+    pub(super) status: String,
+    pub(super) completed: Option<u64>,
+    pub(super) total: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PullEvent {
+    Progress(PullProgress),
+    Complete,
 }
 
 #[derive(Clone)]
@@ -86,6 +107,144 @@ impl OllamaClient {
         })?;
         let bytes = read_success_body(response, "/api/tags").await?;
         parse_models(&bytes)
+    }
+
+    pub(super) async fn delete_model(self, model: String) -> Result<(), OllamaError> {
+        if !valid_model_name(&model) {
+            return Err(OllamaError::InvalidModelName);
+        }
+        let response = self
+            .http
+            .delete(format!("{BASE_URL}/api/delete"))
+            .json(&ModelRequest { name: &model })
+            .send()
+            .await
+            .map_err(|error| {
+                eprintln!("Ollama DELETE /api/delete transport failure: {error}");
+                request_error(&error)
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let bytes = response.bytes().await.map_err(|error| {
+                eprintln!("Ollama DELETE /api/delete error body read failure: {error}");
+                response_error(&error)
+            })?;
+            return Err(parse_http_error(status, &bytes, "/api/delete"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn pull_model_stream(
+        self,
+        model: String,
+    ) -> impl Stream<Item = Result<PullEvent, OllamaError>> + 'static {
+        iced::stream::channel(1, async move |mut sender| {
+            if !valid_model_name(&model) {
+                let _ = sender.send(Err(OllamaError::InvalidModelName)).await;
+                return;
+            }
+
+            let response = match self
+                .http
+                .post(format!("{BASE_URL}/api/pull"))
+                .json(&PullRequest {
+                    name: &model,
+                    stream: true,
+                })
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    eprintln!("Ollama POST /api/pull transport failure: {error}");
+                    let _ = sender.send(Err(request_error(&error))).await;
+                    return;
+                }
+            };
+
+            let status = response.status();
+            if !status.is_success() {
+                let result = match response.bytes().await {
+                    Ok(bytes) => parse_http_error(status, &bytes, "/api/pull"),
+                    Err(error) => {
+                        eprintln!("Ollama POST /api/pull error body read failure: {error}");
+                        if error.is_timeout() {
+                            OllamaError::RequestTimeout
+                        } else {
+                            OllamaError::HttpFailure(status.as_u16())
+                        }
+                    }
+                };
+                let _ = sender.send(Err(result)).await;
+                return;
+            }
+
+            let mut body = response.bytes_stream();
+            let mut pending = Vec::new();
+            let mut complete = false;
+            while let Some(next) = body.next().await {
+                let bytes = match next {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        eprintln!("Ollama POST /api/pull stream interrupted: {error}");
+                        let error = if error.is_timeout() {
+                            OllamaError::RequestTimeout
+                        } else {
+                            OllamaError::PullInterrupted
+                        };
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                };
+                pending.extend_from_slice(&bytes);
+                if pending.len() > MAX_PULL_EVENT_BYTES && !pending.contains(&b'\n') {
+                    let _ = sender.send(Err(OllamaError::InvalidResponse)).await;
+                    return;
+                }
+
+                while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<_> = pending.drain(..=newline).collect();
+                    match parse_pull_event(&line[..line.len() - 1]) {
+                        Ok(PullEvent::Progress(progress)) => {
+                            if sender
+                                .send(Ok(PullEvent::Progress(progress)))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(PullEvent::Complete) => {
+                            let _ = sender.send(Ok(PullEvent::Complete)).await;
+                            return;
+                        }
+                        Err(error) => {
+                            let _ = sender.send(Err(error)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if !pending.iter().all(u8::is_ascii_whitespace) {
+                match parse_pull_event(&pending) {
+                    Ok(PullEvent::Progress(progress)) => {
+                        let _ = sender.send(Ok(PullEvent::Progress(progress))).await;
+                    }
+                    Ok(PullEvent::Complete) => {
+                        complete = true;
+                        let _ = sender.send(Ok(PullEvent::Complete)).await;
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                }
+            }
+            if !complete {
+                let _ = sender.send(Err(OllamaError::PullInterrupted)).await;
+            }
+        })
     }
 
     pub(super) async fn model_supports_thinking(self, model: String) -> Result<bool, OllamaError> {
@@ -242,6 +401,17 @@ struct ChatRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct ModelRequest<'a> {
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+struct PullRequest<'a> {
+    name: &'a str,
+    stream: bool,
+}
+
+#[derive(Serialize)]
 struct ShowRequest<'a> {
     model: &'a str,
     verbose: bool,
@@ -256,6 +426,14 @@ struct ShowResponse {
 #[derive(Deserialize)]
 struct TagsResponse {
     models: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct PullResponse {
+    status: Option<String>,
+    completed: Option<u64>,
+    total: Option<u64>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +470,8 @@ struct ErrorResponse {
     error: Option<String>,
 }
 
+const MAX_PULL_EVENT_BYTES: usize = 1024 * 1024;
+
 async fn read_success_body(
     response: Response,
     endpoint: &'static str,
@@ -322,11 +502,65 @@ fn parse_models(bytes: &[u8]) -> Result<Vec<String>, OllamaError> {
         .filter(|name| !name.is_empty())
         .collect();
 
-    if models.is_empty() {
-        return Err(OllamaError::NoModels);
-    }
-
     Ok(models)
+}
+
+pub(super) fn valid_model_name(model: &str) -> bool {
+    if model.is_empty() || model.len() > 255 || !model.is_ascii() {
+        return false;
+    }
+    let (name, tag) = match model.split_once(':') {
+        Some((name, tag)) if !tag.is_empty() && !tag.contains(':') => (name, Some(tag)),
+        Some(_) => return false,
+        None => (model, None),
+    };
+    let mut segments = name.split('/');
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment.as_bytes()[0].is_ascii_alphanumeric()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    segments.all(valid_segment)
+        && valid_segment(name.rsplit('/').next().unwrap_or_default())
+        && tag.is_none_or(valid_segment)
+}
+
+fn parse_pull_event(bytes: &[u8]) -> Result<PullEvent, OllamaError> {
+    if bytes.len() > MAX_PULL_EVENT_BYTES {
+        return Err(OllamaError::InvalidResponse);
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(OllamaError::InvalidResponse);
+    }
+    let response: PullResponse = serde_json::from_slice(bytes).map_err(|error| {
+        eprintln!("Ollama /api/pull stream returned malformed JSON: {error}");
+        OllamaError::InvalidResponse
+    })?;
+    if let Some(detail) = response.error {
+        eprintln!("Ollama /api/pull stream error: {detail}");
+        return Err(if is_model_not_found(&detail) {
+            OllamaError::ModelNotFound
+        } else {
+            OllamaError::HttpFailure(StatusCode::INTERNAL_SERVER_ERROR.as_u16())
+        });
+    }
+    let status = response
+        .status
+        .filter(|status| !status.trim().is_empty())
+        .ok_or(OllamaError::InvalidResponse)?;
+    if status == "success" {
+        return Ok(PullEvent::Complete);
+    }
+    if response.completed.is_some() != response.total.is_some() {
+        return Err(OllamaError::InvalidResponse);
+    }
+    Ok(PullEvent::Progress(PullProgress {
+        status,
+        completed: response.completed,
+        total: response.total,
+    }))
 }
 
 fn parse_stream_chunk(bytes: &[u8]) -> Result<Option<ParsedStreamChunk>, OllamaError> {
@@ -440,12 +674,70 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_and_malformed_model_lists() {
+    fn accepts_empty_and_rejects_malformed_model_lists() {
         assert_eq!(
             parse_models(br#"{"models":[]}"#),
-            Err(OllamaError::NoModels)
+            Ok(Vec::new())
         );
         assert_eq!(parse_models(b"not json"), Err(OllamaError::InvalidResponse));
+    }
+
+    #[test]
+    fn parses_pull_progress_and_completion_events() {
+        assert_eq!(
+            parse_pull_event(
+                br#"{"status":"downloading digest abc","completed":512,"total":1024}"#
+            ),
+            Ok(PullEvent::Progress(PullProgress {
+                status: "downloading digest abc".into(),
+                completed: Some(512),
+                total: Some(1024),
+            }))
+        );
+        assert_eq!(
+            parse_pull_event(br#"{"status":"pulling manifest"}"#),
+            Ok(PullEvent::Progress(PullProgress {
+                status: "pulling manifest".into(),
+                completed: None,
+                total: None,
+            }))
+        );
+        assert_eq!(
+            parse_pull_event(br#"{"status":"success"}"#),
+            Ok(PullEvent::Complete)
+        );
+    }
+
+    #[test]
+    fn rejects_failed_malformed_and_incomplete_pull_events() {
+        assert_eq!(
+            parse_pull_event(br#"{"error":"model not found"}"#),
+            Err(OllamaError::ModelNotFound)
+        );
+        assert_eq!(
+            parse_pull_event(br#"{"status":"downloading","completed":3}"#),
+            Err(OllamaError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_pull_event(b"{not json"),
+            Err(OllamaError::InvalidResponse)
+        );
+        assert_eq!(
+            parse_pull_event(br#"{"completed":1,"total":2}"#),
+            Err(OllamaError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn validates_registry_model_names_without_accepting_paths_or_options() {
+        assert!(valid_model_name("llama3.2:latest"));
+        assert!(valid_model_name("namespace/model_name:tag-1"));
+        assert!(!valid_model_name(""));
+        assert!(!valid_model_name(" ../model"));
+        assert!(!valid_model_name("model;rm"));
+        assert!(!valid_model_name("model:"));
+        assert!(!valid_model_name("model:latest:other"));
+        assert!(!valid_model_name("namespace//model"));
     }
 
     #[test]

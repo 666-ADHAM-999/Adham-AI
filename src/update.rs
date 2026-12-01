@@ -370,6 +370,31 @@ pub(super) fn update(app: &mut App, message: Message) -> Task<Message> {
                 return check_deep_think_capability(app, model);
             }
         }
+        Message::ModelPullNameEdited(model) => {
+            if !app.model_pull_active && app.deleting_model.is_none() {
+                app.model_pull_name = model;
+                app.model_manager_error = None;
+                app.model_manager_notice = None;
+            }
+        }
+        Message::PullModel => return start_model_pull(app),
+        Message::ModelPullProgress {
+            request_id,
+            result,
+        } => return receive_model_pull_progress(app, request_id, result),
+        Message::CancelModelPull => cancel_model_pull(app),
+        Message::RequestDeleteModel(model) => request_model_deletion(app, model),
+        Message::ConfirmDeleteModel => return confirm_model_deletion(app),
+        Message::CancelDeleteModel => {
+            if app.deleting_model.is_none() {
+                app.pending_model_deletion = None;
+            }
+        }
+        Message::ModelDeleted {
+            request_id,
+            model,
+            result,
+        } => return receive_model_deletion(app, request_id, model, result),
         Message::SetDeepThink(enabled) => {
             if app.active_chat.is_none() {
                 app.deep_think_enabled = enabled && app.deep_think_supported == Some(true);
@@ -916,6 +941,163 @@ fn refresh_models(app: &mut App) -> Task<Message> {
     app.model_status = ModelStatus::Loading;
     app.model_error = None;
     load_models_task(&app.ollama, app.model_request_id)
+}
+
+fn start_model_pull(app: &mut App) -> Task<Message> {
+    if app.model_pull_active || app.deleting_model.is_some() {
+        return Task::none();
+    }
+    let model = app.model_pull_name.trim().to_owned();
+    if !crate::ollama::valid_model_name(&model) {
+        app.model_manager_error = Some(OllamaError::InvalidModelName.user_message().into());
+        app.model_manager_notice = None;
+        return Task::none();
+    }
+
+    app.model_pull_request_id = app.model_pull_request_id.wrapping_add(1);
+    app.model_pull_active = true;
+    app.model_pull_progress = None;
+    app.model_manager_error = None;
+    app.model_manager_notice = None;
+    let request_id = app.model_pull_request_id;
+    let stream = app.ollama.clone().pull_model_stream(model);
+    let (task, abort) = Task::run(stream, move |result| Message::ModelPullProgress {
+        request_id,
+        result,
+    })
+    .abortable();
+    app.model_pull_abort = Some(abort);
+    task
+}
+
+fn cancel_model_pull(app: &mut App) {
+    if !app.model_pull_active {
+        return;
+    }
+    if let Some(abort) = app.model_pull_abort.take() {
+        abort.abort();
+    }
+    app.model_pull_request_id = app.model_pull_request_id.wrapping_add(1);
+    app.model_pull_active = false;
+    app.model_pull_progress = None;
+    app.model_manager_error = None;
+    app.model_manager_notice = Some(
+        "Stopped receiving progress. Ollama does not expose pull cancellation through its API; the download may continue in the background. Refresh models to check for completion."
+            .into(),
+    );
+}
+
+fn receive_model_pull_progress(
+    app: &mut App,
+    request_id: u64,
+    result: Result<crate::ollama::PullEvent, OllamaError>,
+) -> Task<Message> {
+    if request_id != app.model_pull_request_id || !app.model_pull_active {
+        return Task::none();
+    }
+    match result {
+        Ok(crate::ollama::PullEvent::Progress(progress)) => {
+            app.model_pull_progress = Some(progress);
+            Task::none()
+        }
+        Ok(crate::ollama::PullEvent::Complete) => {
+            app.model_pull_active = false;
+            app.model_pull_abort = None;
+            app.model_pull_progress = None;
+            app.model_manager_error = None;
+            app.model_manager_notice = Some("Model pull completed. Refreshing installed models…".into());
+            refresh_models(app)
+        }
+        Err(error) => {
+            app.model_pull_active = false;
+            app.model_pull_abort = None;
+            app.model_pull_progress = None;
+            app.model_manager_error = Some(error.user_message().into());
+            app.model_manager_notice = None;
+            refresh_models(app)
+        }
+    }
+}
+
+fn request_model_deletion(app: &mut App, model: String) {
+    if app.model_pull_active
+        || app.deleting_model.is_some()
+        || !app.models.iter().any(|available| available == &model)
+        || app
+            .active_chat
+            .as_ref()
+            .is_some_and(|active| active.model == model)
+    {
+        return;
+    }
+    app.model_manager_error = None;
+    app.model_manager_notice = None;
+    app.pending_model_deletion = Some(model);
+}
+
+fn confirm_model_deletion(app: &mut App) -> Task<Message> {
+    if app.model_pull_active || app.deleting_model.is_some() {
+        return Task::none();
+    }
+    let Some(model) = app.pending_model_deletion.clone() else {
+        return Task::none();
+    };
+    if !app.models.iter().any(|available| available == &model)
+        || app
+            .active_chat
+            .as_ref()
+            .is_some_and(|active| active.model == model)
+    {
+        app.pending_model_deletion = None;
+        app.model_manager_error =
+            Some("The model is no longer available to delete, or is being used by the active chat.".into());
+        return Task::none();
+    }
+
+    app.model_delete_request_id = app.model_delete_request_id.wrapping_add(1);
+    app.deleting_model = Some(model.clone());
+    app.model_manager_error = None;
+    app.model_manager_notice = None;
+    let request_id = app.model_delete_request_id;
+    Task::perform(app.ollama.clone().delete_model(model.clone()), move |result| {
+        Message::ModelDeleted {
+            request_id,
+            model,
+            result,
+        }
+    })
+}
+
+fn receive_model_deletion(
+    app: &mut App,
+    request_id: u64,
+    model: String,
+    result: Result<(), OllamaError>,
+) -> Task<Message> {
+    if request_id != app.model_delete_request_id
+        || app.deleting_model.as_deref() != Some(model.as_str())
+    {
+        return Task::none();
+    }
+    app.deleting_model = None;
+    app.pending_model_deletion = None;
+    match result {
+        Ok(()) => {
+            app.models.retain(|installed| installed != &model);
+            if app.selected_model.as_deref() == Some(model.as_str()) {
+                app.selected_model = None;
+                invalidate_deep_think_capability(app);
+            }
+            app.model_manager_notice = Some(format!("Deleted {model}. Refreshing installed models…"));
+            app.model_manager_error = None;
+            refresh_models(app)
+        }
+        Err(error) => {
+            app.model_manager_error = Some(error.user_message().into());
+            app.model_manager_notice = None;
+            Task::none()
+        }
+    }
 }
 
 pub(super) fn media_probe_task(
@@ -2336,7 +2518,7 @@ mod tests {
     use crate::documents::{DocumentMetadata, SearchResult, StoredDocument};
     use crate::history::{Conversation, MessageSource, ResponseStatus, Role, StoredMessage};
     use crate::media::BackendStatus;
-    use crate::ollama::{ChatEvent, OllamaError};
+    use crate::ollama::{ChatEvent, OllamaError, PullEvent, PullProgress};
     use crate::theme::ThemeMode;
     use iced::widget::text_editor;
 
@@ -2484,6 +2666,97 @@ mod tests {
         assert_eq!(app.model_status, ModelStatus::Unavailable);
         assert_eq!(app.model_error, Some(OllamaError::Unavailable));
         assert!(app.selected_model.is_none());
+    }
+
+    #[test]
+    fn model_pull_progress_completion_and_cancellation_have_clear_states() {
+        let mut app = ready_app();
+        app.model_pull_name = "llama3.2:latest".into();
+
+        let task = update(&mut app, Message::PullModel);
+        drop(task);
+        assert!(app.model_pull_active);
+        assert_eq!(app.model_pull_request_id, 1);
+        let request_id = app.model_pull_request_id;
+
+        let task = update(
+            &mut app,
+            Message::ModelPullProgress {
+                request_id,
+                result: Ok(PullEvent::Progress(PullProgress {
+                    status: "downloading".into(),
+                    completed: Some(50),
+                    total: Some(100),
+                })),
+            },
+        );
+        drop(task);
+        assert_eq!(app.model_pull_progress.as_ref().unwrap().completed, Some(50));
+
+        let task = update(&mut app, Message::CancelModelPull);
+        drop(task);
+        assert!(!app.model_pull_active);
+        assert!(app.model_manager_notice.as_deref().unwrap().contains("may continue"));
+        assert!(app.model_pull_progress.is_none());
+    }
+
+    #[test]
+    fn completed_model_pull_refreshes_models_without_replacing_chat_state() {
+        let mut app = ready_app();
+        app.model_pull_name = "llama3.2:latest".into();
+        let conversation_id = app.selected_conversation_id.clone();
+        let message_count = app.messages.len();
+        let task = update(&mut app, Message::PullModel);
+        drop(task);
+        let request_id = app.model_pull_request_id;
+
+        let task = update(
+            &mut app,
+            Message::ModelPullProgress {
+                request_id,
+                result: Ok(PullEvent::Complete),
+            },
+        );
+        drop(task);
+
+        assert!(!app.model_pull_active);
+        assert_eq!(app.model_status, ModelStatus::Loading);
+        assert_eq!(app.selected_conversation_id, conversation_id);
+        assert_eq!(app.messages.len(), message_count);
+    }
+
+    #[test]
+    fn model_deletion_requires_confirmation_and_preserves_chat_history() {
+        let mut app = ready_app();
+        let conversation_id = app.selected_conversation_id.clone();
+        let message_count = app.messages.len();
+
+        let task = update(
+            &mut app,
+            Message::RequestDeleteModel("qwen3:4b".into()),
+        );
+        drop(task);
+        assert_eq!(app.pending_model_deletion.as_deref(), Some("qwen3:4b"));
+        assert!(app.models.iter().any(|model| model == "qwen3:4b"));
+
+        let task = update(&mut app, Message::ConfirmDeleteModel);
+        drop(task);
+        assert_eq!(app.deleting_model.as_deref(), Some("qwen3:4b"));
+
+        let request_id = app.model_delete_request_id;
+        let task = update(
+            &mut app,
+            Message::ModelDeleted {
+                request_id,
+                model: "qwen3:4b".into(),
+                result: Ok(()),
+            },
+        );
+        drop(task);
+        assert!(!app.models.iter().any(|model| model == "qwen3:4b"));
+        assert!(app.selected_model.is_none());
+        assert_eq!(app.selected_conversation_id, conversation_id);
+        assert_eq!(app.messages.len(), message_count);
     }
 
     #[test]
