@@ -2,10 +2,10 @@ Origin: Adham AI
 Label: Adham AI
 Suite: resolute
 Codename: resolute
-Date: Wed, 11 Nov 2026 18:03:12 UTC
+Date: Tue, 01 Dec 2026 22:42:05 UTC
 Architectures: amd64
 Components: main
 Description: Adham AI packages for Ubuntu 26.04 LTS AMD64
 SHA256:
- 703575d57906bd28836996b508d7fd85df857756ee2406e72fe52e86b23a12e2              480 main/binary-amd64/Packages
- f9a92b85fac74e5f671a3675dbff5ed4d36c4fe1bcc2b68a2467528eca05cb4a              364 main/binary-amd64/Packages.gz
+ 5dd1133580585c2245c0be2c2b8a73a672dd8e35f402eab456e820965317f163              480 main/binary-amd64/Packages
+ fd9e9bb44fd5dedfc574ecee592c6ee890fdd3759ddde58c193a58ba1af48155              363 main/binary-amd64/Packages.gz
