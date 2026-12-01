@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly REPOSITORY="666-ADHAM-999/Adham-AI"
-readonly APT_URL="https://666-ADHAM-999.github.io/Adham-AI"
+readonly APT_URL="https://666-ADHAM-999.github.io/Adham-AI/apt"
 readonly EXPECTED_BRANCH="main"
 readonly TRUSTED_UPDATE_KEY_SHA256="e49463827250b507c05e326af825a386da6bc18ea4eccc4a165d7dc96e03550d"
 readonly TRUSTED_APT_FINGERPRINT="7265BB14C2568E996CD57B2D6A022D3F14BD84DB"
